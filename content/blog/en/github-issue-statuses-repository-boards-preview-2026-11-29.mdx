@@ -1,0 +1,88 @@
+---
+title: "GitHub Issue Statuses and Repository Boards: Is It Time to Drop the Separate Project Board?"
+description: "GitHub put issue statuses and repository boards into public preview on November 23, 2026. What changes for small teams, how it interacts with Projects, and what to watch before relying on the automation."
+date: "2026-11-29"
+status: "published"
+tags: ["GitHub", "DevOps", "Project Management", "Automation", "Developer Tooling"]
+thumbnail: ""
+author: "webhani"
+slug: "github-issue-statuses-repository-boards-preview-2026-11-29"
+---
+
+On November 23, 2026, GitHub put issue statuses and repository boards into public preview. For many small teams this addresses a long-standing awkwardness: to see work as columns you needed a GitHub Project, which lived outside the repository and carried its own status field, separate from whether an issue was open or closed.
+
+This post covers what the preview adds, where it overlaps with Projects, and how we would evaluate it. The details come from GitHub's changelog and secondary coverage. We have not yet run this on a production repository, so check behavior in a test repository first.
+
+## What is in the preview
+
+- **Seven statuses on an issue:** Backlog, Todo, In progress, In review, Done, Not planned and Duplicate. You set one when creating the issue or from the issue header, and you can filter with `status:`.
+- **Some automatic transitions:** assigning a user moves an issue to Todo, and linking a draft pull request moves it to In progress. GitHub has asked for feedback on both.
+- **Board layout for saved views:** group issues by status and drag cards between columns.
+- **Sync with Projects:** if status values match a GitHub Project's, the two stay in sync.
+- **API access:** statuses are available through GraphQL, the REST API and the MCP server, and can trigger Copilot automations.
+- **Issue fields:** fields other than Priority no longer need to be mapped to an issue type before they appear on an issue.
+
+GitHub has not said when the features leave public preview, so the usual "subject to change" terms apply.
+
+## Why the open/closed model was not enough
+
+An issue is either open or closed. Real work has more states, and teams filled the gap with labels such as `in-progress` and `blocked`, or with a Project field that duplicated the same information. Both approaches have the same weakness: the state lives in a place that is easy to forget to update, and it drifts.
+
+Putting status on the issue itself, with a few transitions driven by assignment and pull requests, reduces the number of manual edits. That is the real benefit. A board is only useful if the data behind it is mostly maintained by events rather than by discipline.
+
+## Projects or repository boards?
+
+The two overlap, and the sync behavior suggests GitHub intends them to coexist. Our current thinking:
+
+| Situation | Suggested choice |
+| --- | --- |
+| One repository, one team, simple flow | Repository board |
+| Work spanning several repositories | Project |
+| Custom fields, roadmaps, iteration planning | Project |
+| Public repositories where contributors want to see status | Repository board |
+
+For a small team, we would try the repository board first and add a Project only when a cross-repository view becomes necessary. Matching status values between the two should keep migration cheap, though that is exactly the behavior to verify in a test repository.
+
+## Automation: where to be careful
+
+Status exposed through GraphQL and REST makes it possible to script around it. A query to list in-progress work, for example, might look like this (field names are illustrative; check the schema, which may change during the preview):
+
+```bash
+gh api graphql -f query='
+  query($owner:String!, $name:String!) {
+    repository(owner:$owner, name:$name) {
+      issues(first: 50, states: OPEN) {
+        nodes { number title }
+      }
+    }
+  }' -f owner=your-org -f name=your-repo
+```
+
+We have deliberately not shown the status field in this query. Because the feature is in preview, we would not hard-code field names in anything that runs unattended until the schema is documented as stable.
+
+Three practical cautions:
+
+1. **Do not build critical automation on preview behavior.** Transition rules may change. A release gate that depends on "Done" being set a certain way is fragile.
+2. **Automatic transitions can be wrong.** "Assigned means Todo" is a reasonable default, but if your team assigns issues to track ownership before planning, you will see surprising status changes. Decide your convention before enabling it widely.
+3. **"Done" closing the issue is a behavior change.** One secondary source says moving an issue to Done closes it as completed. If you have automation that reacts to closed issues, such as release notes or customer notifications, confirm exactly when it fires.
+
+## Agents and the MCP server
+
+Status being available through the MCP server matters if you let coding agents pick up issues. An agent can read the backlog, claim an issue and move it forward, and a human can see this on the board without opening a chat log. The same caution applies as for any agent write access: give it a narrow scope, and treat status changes made by an agent as something a reviewer can undo easily. We would start with read-only access and add write access once the transitions are predictable.
+
+## How we would trial it
+
+1. Create a test repository and enable the preview.
+2. Walk an issue through each status manually, then through assignment and a draft pull request, and record which transitions occur.
+3. Check how your existing automation behaves when an issue moves to Done.
+4. Link a Project with matching status values and confirm the sync in both directions.
+5. Only then pick one real repository for a two-week pilot.
+
+## Takeaways
+
+- Issue statuses fill the gap between open and closed, and a repository board makes them visible without a Project.
+- Event-driven transitions are the main value, but they are in preview and can change.
+- Keep Projects for cross-repository planning, and try repository boards for single-repository work.
+- Verify what "Done" does to your existing automation before enabling it broadly.
+
+If your team is reconsidering how it tracks work across repositories and agents, we are happy to talk through options.
