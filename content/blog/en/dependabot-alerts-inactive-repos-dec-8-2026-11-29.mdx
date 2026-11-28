@@ -1,0 +1,111 @@
+---
+title: "Dependabot Alerts Will Pause on Inactive Repositories on December 8: What to Check This Week"
+description: "GitHub will turn off Dependabot alerts on most repositories with no activity for a year, starting December 8, 2026. Quiet-but-running services are the risk. Here is how to find them and keep alerts on."
+date: "2026-11-29"
+status: "published"
+tags: ["Security", "GitHub", "Dependabot", "DevOps", "Supply Chain"]
+thumbnail: ""
+author: "webhani"
+slug: "dependabot-alerts-inactive-repos-dec-8-2026-11-29"
+---
+
+GitHub announced on November 10, 2026 that, starting December 8, it will turn off Dependabot alerts on most repositories that have had no activity for a year. Existing alerts are archived rather than deleted, and a push to the repository restores them and restarts the one-year clock. A separate change on November 16 extended Dependabot alert dismissal requests from one week to one year when "Prevent direct alert dismissals" is enabled.
+
+The pause is reasonable as a noise-reduction measure. It is a problem for one specific kind of repository: code that is quiet but still running.
+
+## Where this bites
+
+"No commits in a year" and "not in production" are different things. Think of:
+
+- an internal admin tool that works and that nobody wants to touch
+- a batch job or cron worker deployed from a repository that is only changed when requirements change
+- a client's finished project that we or they still host
+- infrastructure-as-code for a stable environment
+- a library vendored by other services
+
+These are exactly the repositories where a new advisory matters most, because nobody is watching them. If alerts silently stop, the first sign of trouble is an incident, not a notification.
+
+The details come from GitHub's changelog and secondary write-ups. Check the changelog for the exact eligibility rules for your plan before you rely on this summary.
+
+## Step 1: Find your inactive repositories
+
+List repositories whose last push is older than roughly eleven months, so you have margin before the cutoff. With the GitHub CLI:
+
+```bash
+ORG=your-org
+CUTOFF=$(date -u -v-11m +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '11 months ago' +%Y-%m-%dT%H:%M:%SZ)
+
+gh repo list "$ORG" --limit 1000 --no-archived \
+  --json name,pushedAt,isPrivate \
+  --jq ".[] | select(.pushedAt < \"$CUTOFF\") | [.name, .pushedAt, .isPrivate] | @tsv"
+```
+
+The first command handles both macOS and Linux `date`. Archived repositories are excluded, since those are presumably intentionally dormant.
+
+## Step 2: Decide for each one
+
+Sort the list into three groups.
+
+1. **Still running in production or staging.** Keep alerts on. See the options below.
+2. **Dormant but could be revived.** Accept that alerts will pause. Add a note to the README saying so.
+3. **Dead.** Archive it. That removes it from your attack surface thinking and makes the intent explicit.
+
+The third group is usually larger than people expect. Archiving is a cleaner answer than leaving repositories in an ambiguous state.
+
+## Step 3: Keep alerts on for what still runs
+
+For group one, a push restores alerts and restarts the clock. The cheapest legitimate push is a scheduled change that does real work. For example, a monthly workflow that opens a dependency-refresh pull request is useful on its own, and it also keeps the repository active:
+
+```yaml
+name: monthly-dependency-refresh
+on:
+  schedule:
+    - cron: "0 1 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm update --save
+      - run: npm test
+      - uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/monthly-deps
+          title: "chore: monthly dependency refresh"
+```
+
+Two caveats. First, we have not confirmed whether the opening of a pull request counts as the activity GitHub measures, or only a push to the default branch; check this against GitHub's documentation. Second, do not add an empty commit job just to game the timer. That hides the real question, which is whether anyone is responsible for the repository. A refresh job that fails tests and gets ignored is not maintenance.
+
+Also pin third-party actions by commit SHA in any workflow you add. A scheduled workflow with write permissions is a good target.
+
+## Step 4: Do not rely on alerts alone
+
+Alerts are one signal. For services that matter, add a second one that does not depend on repository activity:
+
+- run a scheduled SCA scan (for example `npm audit`, `pip-audit` or `osv-scanner`) against the deployed lockfile, and send failures to a channel someone reads
+- scan container images in your registry, not only source repositories
+- keep an ownership list, even a simple spreadsheet, of running services and the repositories that build them
+
+The ownership list is the most valuable item here. Most of the pain from "quiet repositories" comes from not knowing which ones are still deployed.
+
+## The dismissal-request change
+
+The November 16 change is smaller but relevant to teams using delegated alert dismissal. Requests now stay open for a year instead of a week. That removes a practical annoyance, since a request that expired over a holiday had to be resubmitted. It also means stale requests can sit for a long time, so assign a reviewer rotation and review the open queue regularly. The change is live on github.com and, according to GitHub, will ship in GitHub Enterprise Server 3.24.
+
+## Takeaways
+
+- From December 8, Dependabot alerts may stop on repositories with a year of inactivity. Alerts are archived and return after a push.
+- Quiet is not the same as unused. Find repositories that still run and decide on purpose.
+- Archive what is dead. Refresh what is alive. Do not fake activity.
+- Back alerts with a scan of deployed artifacts that does not depend on repository activity.
+
+If you want help auditing a portfolio of repositories and setting up scanning that does not depend on a single GitHub setting, webhani can assist.

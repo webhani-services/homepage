@@ -1,0 +1,88 @@
+---
+title: "GitHubのIssue StatusとRepository Board：別建てのProjectボードは不要になるか"
+description: "GitHubは2026年11月23日、Issue StatusとRepository Boardをpublic previewとして公開しました。小規模チームへの影響、Projectsとの関係、自動化に頼る前に確認すべき点を整理します。"
+date: "2026-11-29"
+status: "published"
+tags: ["GitHub", "DevOps", "Project Management", "Automation", "Developer Tooling"]
+thumbnail: ""
+author: "webhani"
+slug: "github-issue-statuses-repository-boards-preview-2026-11-29"
+---
+
+2026年11月23日、GitHubはIssue StatusとRepository Boardをpublic previewとして公開しました。Issueをカラムで見るには、リポジトリの外にあるGitHub Projectが必要で、しかもそのStatusフィールドはIssueのopen/closedとは別に管理する必要がありました。小規模チームにとっては、この二重管理が悩みの種でした。
+
+この記事では、previewで何が追加されたか、Projectsとどう重なるか、どう評価するかを整理します。内容はGitHubのchangelogと関連記事に基づきます。当社ではまだ本番リポジトリで運用しておらず、まずテスト用リポジトリで挙動を確認することをお勧めします。
+
+## previewの内容
+
+- **Issueに7つのStatus**：Backlog、Todo、In progress、In review、Done、Not planned、Duplicate。作成時またはIssueのヘッダーから設定でき、`status:` で絞り込めます。
+- **一部の自動遷移**：担当者をアサインするとTodo、ドラフトPull Requestをリンクするとin progressに移ります。GitHubは両方についてフィードバックを求めています。
+- **保存したビューのBoardレイアウト**：Statusでグループ化し、カードをカラム間でドラッグできます。
+- **Projectsとの同期**：Status値がGitHub Projectと一致していれば、両者は同期されます。
+- **APIアクセス**：GraphQL、REST API、MCPサーバーから参照でき、Copilotの自動化のトリガーにもなります。
+- **Issue Fields**：Priority以外のフィールドは、Issue Typeに紐づけなくてもIssueに表示できるようになりました。
+
+previewから正式版になる時期は示されておらず、「仕様が変わる可能性がある」という通常の条件が適用されます。
+
+## open/closedだけでは足りなかった理由
+
+Issueはopenかclosedのどちらかです。実際の作業にはもっと多くの状態があり、チームは `in-progress` や `blocked` といったラベルや、Projectのフィールドで補ってきました。どちらも状態が更新を忘れやすい場所にあり、徐々にずれていくという弱点があります。
+
+Statusを Issue自体に持たせ、アサインやPull Requestをきっかけに一部を遷移させることで、手作業の更新が減ります。ここが本当の利点です。Boardが役に立つのは、背後のデータが人の規律ではなくイベントで保たれているときだけです。
+
+## ProjectsとRepository Board、どちらを使うか
+
+両者は重なっており、同期の仕様からも、GitHubは共存させる意図だと読み取れます。当社の現時点での考えは次のとおりです。
+
+| 状況 | 推奨 |
+| --- | --- |
+| 1リポジトリ・1チーム・シンプルなフロー | Repository Board |
+| 複数リポジトリにまたがる作業 | Project |
+| カスタムフィールド、ロードマップ、イテレーション計画 | Project |
+| コントリビューターにStatusを見せたい公開リポジトリ | Repository Board |
+
+小規模チームなら、まずRepository Boardを試し、リポジトリ横断のビューが必要になった時点でProjectを足すのがよいでしょう。両者でStatus値を揃えれば移行コストは低いはずですが、ここはテスト用リポジトリで確かめるべき点です。
+
+## 自動化で注意すること
+
+StatusがGraphQLやRESTで取得できると、周辺の自動化を組めます。以下は、openのIssueを取得するクエリの例です（フィールド名は例示です。previewの間はスキーマが変わる可能性があるため、最新を確認してください）。
+
+```bash
+gh api graphql -f query='
+  query($owner:String!, $name:String!) {
+    repository(owner:$owner, name:$name) {
+      issues(first: 50, states: OPEN) {
+        nodes { number title }
+      }
+    }
+  }' -f owner=your-org -f name=your-repo
+```
+
+このクエリには、あえてStatusフィールドを含めていません。previewの機能なので、スキーマが安定版として文書化されるまでは、無人で動かす処理にフィールド名をハードコードしない方が安全です。
+
+実務上の注意点は3つです。
+
+1. **preview機能の挙動にクリティカルな自動化を載せない**：遷移ルールは変わる可能性があります。「Done」の付き方に依存したリリースゲートは壊れやすくなります。
+2. **自動遷移が意図とずれることがある**：「アサイン＝Todo」は妥当な初期値ですが、計画前に担当者だけ先に付けるチームでは、想定外のStatus変更が起きます。広く有効にする前に運用ルールを決めてください。
+3. **「Done」でIssueがcloseされる挙動**：関連記事の1つは、DoneにするとIssueが完了としてcloseされると伝えています。リリースノートや顧客通知など、closeをトリガーにしている自動化があれば、いつ発火するかを確認してください。
+
+## エージェントとMCPサーバー
+
+MCPサーバーからStatusを扱えることは、コーディングエージェントにIssueを拾わせる運用で意味を持ちます。エージェントがバックログを読み、Issueを担当し、作業を進め、人間はチャットログを開かなくてもBoardで状況を把握できます。ただし、エージェントに書き込み権限を与える場合の注意は同じです。スコープを狭くし、エージェントによるStatus変更はレビュアーがすぐ元に戻せるものとして扱います。まず読み取り専用で始め、遷移が予測できるようになってから書き込みを足すことをお勧めします。
+
+## 試し方
+
+1. テスト用リポジトリを作り、previewを有効にする。
+2. Issueを各Statusに手動で動かし、続けてアサインとドラフトPull Requestを試して、どの遷移が起きるかを記録する。
+3. Doneにしたときに既存の自動化がどう動くかを確認する。
+4. Status値を揃えたProjectをリンクし、双方向の同期を確認する。
+5. その後で、実際の1リポジトリを選んで2週間のパイロットを行う。
+
+## まとめ
+
+- Issue Statusはopen/closedの間を埋め、Repository BoardはProjectなしでそれを可視化する。
+- 主な価値はイベント駆動の遷移だが、previewであり変更されうる。
+- Projectsはリポジトリをまたぐ計画に、Repository Boardは単一リポジトリに使い分ける。
+- 広く有効にする前に、「Done」が既存の自動化に与える影響を確認する。
+
+リポジトリやエージェントをまたぐ作業管理を見直したい場合は、お気軽にご相談ください。

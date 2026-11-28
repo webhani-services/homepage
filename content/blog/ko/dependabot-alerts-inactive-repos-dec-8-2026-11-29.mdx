@@ -1,0 +1,111 @@
+---
+title: "12월 8일부터 비활성 Repository의 Dependabot Alert 중단: 이번 주에 확인할 것"
+description: "GitHub는 2026년 12월 8일부터 1년간 활동이 없는 대부분의 Repository에서 Dependabot Alert를 끕니다. 조용하지만 운영 중인 Service가 위험 대상입니다. 찾는 방법과 대응을 정리합니다."
+date: "2026-11-29"
+status: "published"
+tags: ["Security", "GitHub", "Dependabot", "DevOps", "Supply Chain"]
+thumbnail: ""
+author: "webhani"
+slug: "dependabot-alerts-inactive-repos-dec-8-2026-11-29"
+---
+
+GitHub는 2026년 11월 10일, 12월 8일부터 1년간 활동이 없는 대부분의 Repository에서 Dependabot Alert를 끄겠다고 발표했습니다. 기존 Alert는 삭제되지 않고 Archive되며, Push가 발생하면 복원되고 1년의 기준도 다시 시작됩니다. 또한 11월 16일에는 "Prevent direct alert dismissals"를 사용하는 경우 Dependabot Alert 해제 요청의 유효 기간이 1주일에서 1년으로 늘어났습니다.
+
+Noise를 줄이는 조치로서는 타당합니다. 다만 "Commit은 없지만 운영 중인 코드"를 가진 Repository에는 문제가 됩니다.
+
+## 영향을 받기 쉬운 Repository
+
+"1년간 Commit 없음"과 "운영에서 쓰이지 않음"은 다릅니다. 예를 들면 다음과 같습니다.
+
+- 잘 동작해서 아무도 건드리지 않으려는 사내 관리 도구
+- 요구사항이 바뀔 때만 수정되는 Batch 또는 cron Worker
+- 납품이 끝났지만 저희 또는 고객이 계속 호스팅하는 Project
+- 안정화된 환경의 Infrastructure as Code
+- 다른 Service가 Vendoring해서 쓰는 Library
+
+아무도 지켜보지 않는 이런 Repository야말로 새 취약점 정보가 가장 중요합니다. Alert가 조용히 멈추면 첫 신호가 Incident가 될 수 있습니다.
+
+내용은 GitHub Changelog와 관련 기사를 기준으로 합니다. Plan별 적용 조건은 Changelog에서 직접 확인해 주십시오.
+
+## Step 1: 비활성 Repository 찾기
+
+기준일까지 여유를 두고, 마지막 Push가 약 11개월 이상 지난 Repository를 나열합니다. GitHub CLI 예시입니다.
+
+```bash
+ORG=your-org
+CUTOFF=$(date -u -v-11m +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d '11 months ago' +%Y-%m-%dT%H:%M:%SZ)
+
+gh repo list "$ORG" --limit 1000 --no-archived \
+  --json name,pushedAt,isPrivate \
+  --jq ".[] | select(.pushedAt < \"$CUTOFF\") | [.name, .pushedAt, .isPrivate] | @tsv"
+```
+
+`date`는 macOS와 Linux 모두에서 동작하도록 했습니다. Archive된 Repository는 의도적으로 휴면 상태이므로 제외합니다.
+
+## Step 2: Repository별로 판단하기
+
+세 그룹으로 나눕니다.
+
+1. **운영 또는 Staging에서 동작 중**: Alert를 유지합니다. 방법은 아래를 참고해 주십시오.
+2. **휴면이지만 되살릴 수 있음**: Alert 중단을 받아들이고 README에 그 사실을 적어 둡니다.
+3. **불필요**: Archive합니다. 공격 표면으로 고려할 범위에서 빠지고 의도도 분명해집니다.
+
+세 번째 그룹은 생각보다 큰 경우가 많습니다. 애매한 상태로 두는 것보다 Archive하는 편이 깔끔합니다.
+
+## Step 3: 운영 중인 Repository는 Alert 유지하기
+
+첫 번째 그룹은 Push로 Alert가 복원되고 기준이 다시 시작됩니다. 가장 무리 없는 방법은 실제로 의미 있는 일을 하는 정기 작업입니다. 예를 들어 매월 의존성 갱신 Pull Request를 만드는 Workflow는 그 자체로 유용하며, 결과적으로 Repository도 활동 상태로 유지됩니다.
+
+```yaml
+name: monthly-dependency-refresh
+on:
+  schedule:
+    - cron: "0 1 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm update --save
+      - run: npm test
+      - uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/monthly-deps
+          title: "chore: monthly dependency refresh"
+```
+
+주의할 점이 두 가지 있습니다. 첫째, Pull Request를 여는 것이 GitHub가 말하는 "활동"에 포함되는지, 기본 Branch로의 Push만 해당하는지는 저희가 확인하지 못했습니다. GitHub 문서로 확인해 주십시오. 둘째, Timer를 속이기 위한 빈 Commit Job은 피하십시오. "누가 이 Repository를 책임지는가"라는 본질적인 질문이 가려집니다. Test가 실패한 채 무시되는 갱신 Job은 유지 보수라고 할 수 없습니다.
+
+추가하는 Workflow에서는 서드파티 Action을 Commit SHA로 고정하십시오. 쓰기 권한을 가진 정기 실행 Workflow는 공격 대상이 되기 쉽습니다.
+
+## Step 4: Alert만 믿지 않기
+
+Alert는 하나의 신호일 뿐입니다. 중요한 Service에는 Repository 활동에 의존하지 않는 두 번째 장치를 더하십시오.
+
+- 배포된 lockfile에 대해 정기적으로 SCA Scan(`npm audit`, `pip-audit`, `osv-scanner` 등)을 실행하고, 실패를 누군가 확인하는 Channel로 알립니다.
+- Source뿐 아니라 Registry의 Container Image도 Scan합니다.
+- 운영 중인 Service와 이를 Build하는 Repository의 대응표를 간단한 Spreadsheet로라도 관리합니다.
+
+가장 가치가 큰 것은 대응표입니다. "조용한 Repository"의 어려움 대부분은 어느 것이 아직 배포 중인지 모르는 데서 비롯됩니다.
+
+## 해제 요청 변경 사항
+
+11월 16일의 변경은 작지만, 위임된 Alert 해제를 쓰는 팀에는 관련이 있습니다. 요청 유효 기간이 1주일에서 1년이 되었습니다. 연휴 중에 만료되어 다시 제출해야 하던 번거로움이 사라집니다. 반면 오래된 요청이 오래 남기 쉬우므로, 검토 담당을 순환 배정하고 미처리 목록을 정기적으로 확인하십시오. github.com에서는 이미 사용할 수 있고, GitHub에 따르면 GitHub Enterprise Server 3.24에서 제공될 예정입니다.
+
+## 정리
+
+- 12월 8일부터 1년간 활동이 없는 Repository에서는 Dependabot Alert가 중단될 수 있습니다. Alert는 Archive되며 Push하면 돌아옵니다.
+- 조용하다고 해서 쓰이지 않는 것은 아닙니다. 운영 중인 Repository를 찾아 의도적으로 판단하십시오.
+- 불필요한 것은 Archive하고, 운영 중인 것은 갱신하십시오. 활동을 위장하지 마십시오.
+- Alert와 별개로, Repository 활동에 의존하지 않는 배포 산출물 Scan을 갖추십시오.
+
+Repository 전체 점검이나, GitHub의 단일 설정에 의존하지 않는 Scan 체계 구축이 필요하시면 webhani가 도와드리겠습니다.
