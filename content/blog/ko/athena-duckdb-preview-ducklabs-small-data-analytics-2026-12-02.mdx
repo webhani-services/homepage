@@ -1,0 +1,87 @@
+---
+title: "Athena에 DuckDB가 들어옵니다: DuckLabs 인수가 일상적인 분석에 의미하는 것"
+description: "AWS가 re:Invent 2026에서 DuckDB 기반 Amazon Athena Preview를 발표했습니다. In-process 분석이 Warehouse보다 적합한 경우와, S3 데이터에 지금 바로 DuckDB를 적용해 보는 방법을 설명합니다."
+date: "2026-12-02"
+status: "published"
+tags: ["AWS", "DuckDB", "Athena", "Database", "Analytics"]
+thumbnail: ""
+author: "webhani"
+slug: "athena-duckdb-preview-ducklabs-small-data-analytics-2026-12-02"
+---
+
+AWS는 re:Invent 2026에서 DuckDB를 적용한 Amazon Athena Preview를 발표했고, 보도에 따르면 Amazon EMR과 Redshift가 뒤따를 예정입니다. AWS는 8월에 DuckDB 개발사인 DuckLabs 인수를 발표했으며, DuckDB 창시자들이 AWS에 합류합니다. AWS는 DuckDB가 MIT License의 Open Source로, 독립된 DuckDB Foundation 아래에서 계속 유지된다고 밝혔습니다. Athena Preview에 대해 저희가 확인한 것은 Keynote 보도뿐이므로 세부 사양은 추측하지 않겠습니다. 대신 일반적인 Product 팀에게 DuckDB가 왜 중요한지, 그리고 S3 데이터에 지금 바로 쓰는 방법을 다룹니다.
+
+## 이 조합이 의미 있는 이유
+
+Product 회사의 분석 질문 대부분은 규모가 작습니다. "지난주 Plan별 가입자 수는?", "어제 5xx가 가장 많았던 Endpoint는?" 같은 질문이고, 데이터는 보통 S3에 있는 수 GB에서 수백 GB의 Parquet이나 CSV입니다. 분산 Engine도 처리할 수 있지만, 시작 지연과 비용 구조는 훨씬 큰 Workload를 전제로 설계되어 있습니다.
+
+DuckDB는 In-process 방식의 Columnar Engine입니다. Application이나 Notebook 안에서 실행되고, Parquet을 직접 읽으며, 단일 머신에서 Vectorized 실행을 수행합니다. AWS가 공식적으로 밝힌 목표는 일상적인 Query에 강한 DuckDB와 S3 및 분석 Service의 확장성을 결합하는 것입니다. 작은 Query는 DuckDB 계열 Engine으로, 큰 Query는 분산 Engine으로 Managed Service가 나눠 준다면, 지금 많은 팀이 수작업으로 내리는 판단이 사라집니다.
+
+## 내 S3 데이터로 시험해 보기
+
+Preview를 기다리지 않아도 됩니다. DuckDB는 `httpfs` Extension과 표준 AWS 자격 증명 Chain으로 S3를 직접 Query할 수 있습니다.
+
+```sql
+INSTALL httpfs;
+LOAD httpfs;
+
+CREATE SECRET aws_s3 (
+  TYPE s3,
+  PROVIDER credential_chain
+);
+
+SELECT
+  plan,
+  count(*) AS signups
+FROM read_parquet('s3://your-bucket/events/signups/dt=2026-11-*/*.parquet')
+GROUP BY plan
+ORDER BY signups DESC;
+```
+
+Python에서는 몇 줄로 같은 Query를 실행할 수 있습니다.
+
+```python
+import duckdb
+
+con = duckdb.connect()
+con.execute("INSTALL httpfs; LOAD httpfs;")
+con.execute("CREATE SECRET aws_s3 (TYPE s3, PROVIDER credential_chain)")
+
+df = con.execute(
+    """
+    SELECT status, count(*) AS n
+    FROM read_parquet('s3://your-bucket/logs/dt=2026-12-01/*.parquet')
+    GROUP BY status
+    ORDER BY n DESC
+    """
+).fetchdf()
+print(df)
+```
+
+Region 간 데이터 전송 비용을 피하려면, 데이터와 같은 Region의 EC2나 CI Runner처럼 데이터에 가까운 곳에서 실행하십시오.
+
+## 단일 Node 분석이 적합한 경우
+
+고객과 이야기할 때 다음과 같은 기준을 사용합니다.
+
+- **Query당 Scan이 대략 1 TB 미만이고 동시 사용자가 적은 경우**: 단일 Node Engine으로 충분한 경우가 많고 비용도 낮습니다.
+- **동시 Dashboard가 많거나, 엄격한 격리가 필요하거나, 수 TB 규모의 Scan이 있는 경우**: 분산 Engine이나 Warehouse의 가치가 여전히 있습니다.
+- **정기 Batch 변환**: 어느 쪽이든 가능합니다. 팀이 운영하기 쉬운 쪽을 고르십시오.
+
+이 수치들은 Benchmark가 아니라 경험칙입니다. Partitioning, 파일 크기, 읽는 Column 수가 Engine 차이보다 더 큰 영향을 주는 경우도 많습니다. 128 MB~1 GB 크기의 Parquet 파일과 적절한 Partition Key는 어떤 Engine에서도 빠르고, 작은 파일이 수천 개 있으면 어떤 Engine에서도 느려집니다.
+
+## 도입 전에 확인할 사항
+
+1. **Preview 상태입니다.** 동작, 제한, 가격이 바뀔 수 있습니다. 일반 제공(GA)과 가격 Page가 나오기 전까지 운영 Report는 기존 구성에 두는 것이 안전합니다.
+2. **SQL 호환성.** DuckDB의 SQL Dialect는 Presto/Trino 계열인 Athena와 함수 및 날짜 처리가 다릅니다. Query를 옮길 때는 문법뿐 아니라 결과도 검증하십시오.
+3. **Table Format.** Iceberg를 사용 중이라면 새 Engine에서의 Catalog와 Snapshot 읽기를 동일할 것이라 가정하지 말고 확인하십시오.
+4. **접근 제어.** In-process Engine은 호출자의 자격 증명을 그대로 사용합니다. 분석가와 Agent에게는 대상 Bucket에 대한 읽기 전용이며 범위가 제한된 Role을 사용하게 하십시오. Coding Agent가 임시 Query를 실행하는 일이 늘고 있어 이전보다 더 중요해졌습니다.
+5. **비용 모델.** Athena는 현재 Scan 데이터량 기준으로 과금합니다. DuckDB 기반 Mode에서도 같은지 확인하고, 이미 비용을 내고 있는 작은 Instance에서 DuckDB를 실행하는 경우와 비교하십시오.
+
+## Agent와 분석의 궁합
+
+실무적으로 주목할 이유가 하나 더 있습니다. Coding Agent와 분석 Agent는 SQL 작성에 뛰어나고, DuckDB는 그 Feedback Loop를 짧게 만듭니다. 로컬이나 S3의 Parquet에 대해 수 밀리초에서 수 초 안에 Query를 실행하고 결과를 보고 다듬을 수 있습니다. 읽기 전용 자격 증명과 Query Timeout을 함께 적용하면, Warehouse 관리자 권한을 주지 않고도 유용한 조사 도구로 쓸 수 있습니다.
+
+## 정리
+
+Athena Preview는 추적할 가치가 있지만, 이번 주에 할 수 있는 저비용 첫걸음은 따로 있습니다. Scan 규모가 수백 GB 미만인 정기 Report 하나를 골라 DuckDB Query로 다시 작성하고, 현재 구성과 비용 및 실행 시간을 비교해 보십시오. 그 결과가 GA 이후 Managed 버전이 우리에게 의미가 있는지 판단하는 근거가 됩니다.

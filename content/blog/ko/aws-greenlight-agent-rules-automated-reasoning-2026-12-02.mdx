@@ -1,0 +1,97 @@
+---
+title: "AWS Greenlight가 말하는 것: 설득당하지 않는 AI Agent 규칙 설계"
+description: "AWS가 re:Invent 2026에서 Preview로 공개한 Greenlight는 AI Agent가 정의된 규칙을 벗어나지 않는지 자동 추론으로 검증하는 Service입니다. 그 의미와, 지금 바로 적용할 수 있는 결정론적 Guardrail 구성 방법을 정리합니다."
+date: "2026-12-02"
+status: "published"
+tags: ["AWS", "AI Agent", "Security", "Authorization", "Cedar"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-greenlight-agent-rules-automated-reasoning-2026-12-02"
+---
+
+AWS는 re:Invent 2026에서 AI Agent가 정의된 규칙 안에 머무는지 자동 추론(automated reasoning)으로 검증하는 Greenlight를 Preview로 공개했습니다. Keynote 보도에서는 Prompt가 아니라 증명(proof)에 기반한 방식이라고 설명합니다. 다만 아직 Preview 단계이고, 저희가 확인한 것도 보도 내용뿐 공식 Documentation이 아닙니다. 그래서 이 글은 Greenlight 자체를 평가하기보다, 이것이 가리키는 설계 문제와 이미 존재하는 도구로 지금 할 수 있는 대응에 초점을 맞춥니다.
+
+## 문제: Prompt에 적은 규칙은 부탁에 불과합니다
+
+대부분의 팀은 System Prompt로 Agent를 제약합니다. "운영 데이터는 삭제하지 말 것", "환불은 100달러까지만" 같은 식입니다. 하지만 Model은 설득당할 수 있고, 긴 Context에서 혼란을 일으킬 수 있으며, Tool 결과에 섞여 들어온 악성 지시(Prompt Injection)를 따를 수도 있습니다. 자연어 규칙은 제약하려는 대상 자신이 지키도록 맡기는 구조라는 한계가 있습니다.
+
+대안은 규칙을 Model 바깥에서 강제하는 것입니다.
+
+- Agent가 Tool 호출을 제안합니다.
+- Policy Engine이 명시적 규칙으로 평가합니다.
+- 허용된 호출만 실제 System에 도달합니다.
+
+자동 추론은 그 위에 한 층을 더합니다. 샘플 Request로 Policy를 테스트하는 데 그치지 않고, "지원 역할의 Agent가 결제 데이터를 읽을 수 있는 Request가 존재하는가?" 같은 질문을 Policy 자체에 대해 Solver로 빠짐없이 검증할 수 있습니다. AWS는 IAM에서 오래전부터 이 방식을 사용해 왔고, Amazon Bedrock AgentCore의 Policy 기능에서도 분석하기 쉽게 설계된 Policy 언어 Cedar를 사용합니다. Greenlight는 그 연장선으로 보이지만, 구체적인 동작 방식은 보도만으로는 판단할 수 없습니다.
+
+## 지금 할 수 있는 것: Tool 경계에서의 결정론적 검사
+
+새 AWS Service를 기다릴 필요는 없습니다. Agent와 Tool 사이에 Policy 검사를 두면 됩니다. 아래는 단순한 규칙 테이블로 만든 TypeScript 스케치이며, 핵심은 Engine이 아니라 배치 위치입니다.
+
+```ts
+type ToolCall = {
+  tool: string;
+  args: Record<string, unknown>;
+  actor: { role: "support" | "admin" };
+};
+
+type Decision = { allow: true } | { allow: false; reason: string };
+
+const rules: Array<(c: ToolCall) => Decision | null> = [
+  // 파괴적인 Tool은 admin이 아니면 거부
+  (c) =>
+    c.tool.startsWith("delete_") && c.actor.role !== "admin"
+      ? { allow: false, reason: "destructive tool requires admin" }
+      : null,
+  // Model이 무엇을 주장하든 환불 한도는 고정
+  (c) =>
+    c.tool === "issue_refund" && Number(c.args.amount) > 100
+      ? { allow: false, reason: "refund exceeds 100 limit" }
+      : null,
+];
+
+export function authorize(call: ToolCall): Decision {
+  for (const rule of rules) {
+    const result = rule(call);
+    if (result) return result;
+  }
+  return { allow: true };
+}
+```
+
+중요한 성질은 두 가지입니다. 판정이 결정론적이어서 같은 호출에는 항상 같은 결과가 나온다는 점, 그리고 거부 사유를 Tool Error로 Agent에게 돌려주면 맹목적인 재시도 대신 계획을 다시 세우게 할 수 있다는 점입니다.
+
+## 본격적인 Policy 언어로 옮기기
+
+Tool과 Role이 수십 개로 늘면 규칙 테이블은 감사하기 어려워집니다. Cedar 같은 Policy 언어는 규칙을 Application Code에서 분리하고 정적 분석도 가능하게 합니다. 아래는 Cedar 스타일의 예시입니다(설명용이며 AgentCore의 특정 Schema와 대응하지 않습니다).
+
+```cedar
+forbid (
+  principal in Role::"support",
+  action == Action::"IssueRefund",
+  resource
+)
+when { context.amount > 100 };
+```
+
+Cedar는 표현력을 의도적으로 제한합니다. 반복문이 없고 `forbid`는 항상 `permit`보다 우선합니다. 이 제약 덕분에 분석이 현실적으로 가능해집니다. 도입한다면 "지원 역할은 100을 넘는 환불을 발행할 수 없다", "어떤 Agent Role도 `secrets` Resource를 읽을 수 없다" 같은 확인하고 싶은 성질을 Test로 작성해 두고, Policy가 바뀔 때마다 실행하는 습관이 유용합니다.
+
+## 자동 추론이 돕는 범위와 돕지 못하는 범위
+
+자동 추론은 Policy 자체의 검증, 즉 모순, 과도한 허용, 의도하지 않은 경로를 찾는 데 강합니다. 하지만 그 Policy가 올바른지는 알려주지 않습니다. 고객 이메일 읽기와 외부 Webhook 호출을 모두 허용하는 Policy는, 완벽히 검증되었더라도 정보 유출을 허용합니다. 다음 항목은 별개의 관심사로 다뤄야 합니다.
+
+- **Authorization**: 이 Identity가 어떤 Tool과 Resource에 접근해도 되는가
+- **Data Flow**: 한 Tool에서 읽은 데이터를 다른 Tool로 내보낼 수 없는가
+- **Approval**: Policy와 무관하게 사람의 승인이 필요한 작업은 무엇인가
+- **Observability**: 허용과 거부 판단이 Session 단위로 기록되는가
+
+보도를 기준으로 Greenlight는 첫 번째 항목을 다루며, 나머지는 여전히 직접 설계해야 합니다.
+
+## webhani의 권장 사항
+
+1. **Agent의 Tool을 영향 범위별로 분류합니다.** 읽기 전용, 되돌릴 수 있는 쓰기, 되돌릴 수 없는 쓰기, 외부 전송 순으로 Policy 작업의 우선순위를 정합니다.
+2. **Model 바깥에서 강제합니다.** 중요한 규칙은 Model이 따르기로 선택하는지에 의존하면 안 됩니다.
+3. **Agent에게 전용 Identity를 부여합니다.** 사람의 자격 증명을 공유하면 감사와 폐기가 어려워집니다. Task 단위로 범위를 좁힌 단기 자격 증명이 안전한 기본값입니다.
+4. **거부를 Log로 남깁니다.** 거부 건수의 급증은 Prompt Injection이나 Agent 오동작의 조기 신호입니다.
+5. **Greenlight는 지켜봅니다.** Preview 단계입니다. Documentation, 가격, 지원 Region이 공개되면 Cedar 기반 Policy로 이미 얻을 수 있는 효과와 비교해 평가하시기 바랍니다.
+
+이번 Keynote가 보여주는 큰 흐름은, Agent를 신뢰하는 Code가 아니라 Authorization이 필요한 Principal로 다루는 방향으로 업계가 수렴하고 있다는 점입니다. 이 경계를 지금 만들어 두면 나중에 어떤 Managed Service를 선택하더라도 설계를 그대로 활용할 수 있습니다.
