@@ -1,0 +1,110 @@
+---
+title: "Amazon Ergo: 새 Open-Weight Coding Model을 라우팅하기 전에 평가하는 방법"
+description: "AWS가 re:Invent 2026에서 Coding과 지식 업무용 Open-Weight Model인 Amazon Ergo를 발표했습니다. 발표 내용을 그대로 믿기보다, 어떤 새 Model이든 자사 Task로 검증할 수 있는 작은 평가 Harness를 소개합니다."
+date: "2026-12-02"
+status: "published"
+tags: ["AI", "LLM", "AWS", "Open-Weight", "Evaluation"]
+thumbnail: ""
+author: "webhani"
+slug: "amazon-ergo-open-weight-coding-model-evaluation-2026-12-02"
+---
+
+AWS는 re:Invent 2026에서 Amazon Ergo를 발표했습니다. Keynote 보도에 따르면 Coding과 지식 업무용 Open-Weight Model이며, AWS의 Trainium3 위에서 구축되었고 성능, 속도, 비용의 균형을 목표로 한다고 합니다. Parameter 수, License 조건, Benchmark 방법론은 저희가 참조할 수 있었던 자료에서는 확인되지 않았습니다. 따라서 이 글은 Model의 우열을 평가하지 않고, 새 Model이 나올 때마다 해야 할 일, 즉 자사 Task로 채택 여부를 판단하는 절차를 다룹니다.
+
+## 공개 Benchmark로는 답이 나오지 않는 이유
+
+공개 Benchmark는 공개된 문제에 대한 일반적인 능력을 측정합니다. 실제로 알고 싶은 것은 더 좁은 질문입니다. "우리 TypeScript Monorepo에서 우리 Test를 사용해 Bug를 고칠 수 있는가? 감당할 수 있는 비용과 Latency로." Leaderboard에서 비슷한 Model도 특정 Codebase, Tool 호출 형식, 언어 구성에 따라 결과가 크게 달라집니다. 저희의 경우 일본어 주석과 Commit Message도 현실적인 변수입니다.
+
+Open-Weight는 Hosted 전용 Model과 비교해 실무상 두 가지가 다릅니다.
+
+- **Version을 고정할 수 있습니다.** 모르는 사이에 동작이 바뀌지 않으므로 재현성과 변경 관리에 도움이 됩니다.
+- **실행 위치를 선택할 수 있습니다.** 데이터 소재지와 Privacy 요건을 맞추기 쉬워지지만, 대신 추론 Infrastructure를 직접 운영하거나 Managed Hosting을 사용해야 합니다.
+
+둘 다 Model이 좋다는 뜻은 아닙니다. 검증하기 쉽고 통제하기 쉬워진다는 뜻일 뿐입니다.
+
+## 작고 정직한 평가 Set 만들기
+
+자사 이력에서 20~50개의 Task를 모읍니다. 실패하는 Test가 연결된 Merge된 Pull Request나, 최근 닫힌 Issue가 좋은 출처입니다. 각 Task에는 다음을 기록합니다.
+
+- 수정 전 Repository 상태
+- 문제를 설명하는 Prompt
+- 수정이 올바른 경우에만 통과하는 Command
+
+검증 가능한 Task가 중요합니다. 출력을 읽고 판단하면 유창한 답변에 유리한 편향이 생깁니다.
+
+## 최소한의 Harness
+
+많은 Open-Weight Model은 vLLM이나 Managed Hosting 등을 통해 OpenAI 호환 Endpoint로 제공할 수 있습니다. 아래 Harness는 그런 Endpoint에 Task를 보내고, Test가 통과한 경우에만 성공으로 처리합니다. 어디까지나 Sketch이며, Model이 작성한 Code를 실행하기 전에 필요한 Sandbox는 포함하지 않았습니다.
+
+```python
+import json, os, shlex, subprocess, tempfile, time
+from openai import OpenAI
+
+client = OpenAI(base_url=os.environ["MODEL_BASE_URL"], api_key=os.environ["MODEL_API_KEY"])
+MODEL = os.environ["MODEL_NAME"]
+
+def run_task(task: dict) -> dict:
+    start = time.time()
+    resp = client.chat.completions.create(
+        model=MODEL,
+        temperature=0,
+        messages=[
+            {"role": "system", "content": "Return a unified diff only."},
+            {"role": "user", "content": task["prompt"]},
+        ],
+    )
+    patch = resp.choices[0].message.content
+    usage = resp.usage
+
+    with tempfile.TemporaryDirectory() as work:
+        subprocess.run(["git", "clone", "-q", task["repo"], work], check=True)
+        subprocess.run(["git", "checkout", "-q", task["base_sha"]], cwd=work, check=True)
+        applied = subprocess.run(["git", "apply", "-"], input=patch, text=True, cwd=work).returncode == 0
+        passed = applied and subprocess.run(shlex.split(task["test_cmd"]), cwd=work).returncode == 0
+
+    return {
+        "id": task["id"],
+        "passed": passed,
+        "seconds": round(time.time() - start, 1),
+        "tokens": usage.total_tokens if usage else None,
+    }
+
+tasks = [json.loads(line) for line in open("tasks.jsonl")]
+results = [run_task(t) for t in tasks]
+print(f"pass rate: {sum(r['passed'] for r in results)}/{len(results)}")
+print(json.dumps(results, indent=2))
+```
+
+같은 파일을 현재 Model과 후보 Model 모두에 실행합니다. Temperature는 0으로 두고, 이 정도 Sample 수에서는 한 번의 실행에 Noise가 크므로 몇 차례 반복하십시오.
+
+## 무엇을 비교할 것인가
+
+| 관점 | 이유 |
+| --- | --- |
+| 자사 Task 통과율 | 가장 중요한 지표 |
+| 통과 1건당 비용 | Token 단가가 싸도 해결 1건당으로는 더 비쌀 수 있음 |
+| Latency | 대화형 사용과 Background Agent는 허용 범위가 다름 |
+| 실패 유형 | 깨진 diff나 Tool 호출 오류는 Prompt로 고칠 수 있지만, 논리 오류는 보통 고칠 수 없음 |
+| 편차 | 꾸준히 60%인 Model이 40%와 80% 사이를 오가는 Model보다 다루기 쉬움 |
+
+저희가 가장 자주 쓰는 지표는 통과 1건당 비용입니다. 다른 Model이 한 번에 내는 결과를 맞추는 데 세 번의 시도가 필요하다면, 가격표와 상관없이 더 싼 것이 아닙니다.
+
+## Open-Weight Model이 자리 잡기 쉬운 곳
+
+고객 프로젝트에서 최상위 Model을 완전히 대체하는 경우는 드뭅니다. 흔한 구성은 Task별 라우팅입니다.
+
+- **명세가 명확한 대량 작업**(Test 추가, 기계적 Refactoring, docstring): 자동 검증과 함께 저렴한 Open-Weight Model 사용
+- **모호한 설계나 여러 영역에 걸친 변경**: 사용 가능한 가장 강력한 Model을 쓰고 사람이 Review
+- **민감한 Code**: 제3자 전송이 Policy로 금지된 경우 Self-hosted Model 사용
+
+라우팅은 각 단계에 검증 절차가 있을 때만 성립합니다. 그렇지 않다면 측정되지 않은 위험을 감수하면서 비용을 아끼는 것에 불과합니다.
+
+## 새 Model 도입 전 Checklist
+
+1. License를 읽습니다. "Open-Weight"가 상업적 이용에 관대하다는 뜻은 아니므로 자사 경우의 조건을 확인하십시오.
+2. 추론이 어디에서 실행되고 누가 Prompt를 볼 수 있는지 확인합니다.
+3. 자체 평가를 실행하고 결과를 Model Version과 함께 보관합니다.
+4. 위험이 낮은 Task 범주에서 시작하고 Rollback 경로를 마련합니다.
+5. Model이나 Prompt가 바뀌면 평가를 다시 실행합니다.
+
+Amazon Ergo는 일부 Workload에 충분히 잘 맞을 수도 있습니다. 확인하는 방법은 다른 Model과 같습니다. 실제 Task 수십 개, 각각의 합격/불합격 Test, 그리고 나란히 놓고 비교한 수치입니다.
