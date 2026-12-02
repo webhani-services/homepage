@@ -1,0 +1,100 @@
+---
+title: "Bedrock Spending Caps and Smart Routing: Practical LLM Cost Control for Agent Workloads"
+description: "AWS previewed per-user and per-role spending caps plus difficulty-based model routing for Amazon Bedrock at re:Invent 2026. What they do, what the savings claims do and do not tell you, and how to build the same controls today."
+date: "2026-12-03"
+status: "published"
+tags: ["AWS", "Bedrock", "LLM", "Cost Optimization", "AI Agents"]
+thumbnail: ""
+author: "webhani"
+slug: "bedrock-gateway-spending-caps-smart-routing-llm-cost-control-2026-12-03"
+---
+
+LLM cost problems rarely show up in a demo. They show up when an agent loops, when one team's batch job runs all weekend, or when every request, including trivial ones, goes to the most capable model. At re:Invent 2026, AWS previewed two Bedrock features aimed at these cases: spending caps and smart routing.
+
+This post is based on conference coverage. Both features are in gated preview, and the savings numbers are AWS's early results. Treat them as direction, not as a forecast for your workload.
+
+## What was announced
+
+**Spending caps.** Administrators set a dollar limit per user, group or IAM role. Once the limit is reached, requests are blocked before they reach a model, and responses report the remaining budget. One report mentions daily, weekly or monthly windows.
+
+**Smart routing.** Each request is sent to a model chosen by task difficulty: harder tasks go to a more capable model, simpler ones to a cheaper model. Coverage says it currently works with Anthropic and OpenAI models. AWS cited roughly 40 to 50 percent lower cost than always using the most capable model, and one customer reported an average of 57 percent on its own benchmark.
+
+AWS also said Bedrock spending has grown more than tenfold this year. That context explains the timing: cost controls become urgent once agents, which make many calls per task, move into production.
+
+## How to read the savings claim
+
+A cost reduction from routing is only as good as the router's judgment. Two questions decide whether the number transfers to you:
+
+1. **What fraction of your traffic is genuinely easy?** Classification, extraction, short rewrites and format conversion often are. Multi-file code changes and long-horizon planning are not. If most of your calls are hard, there is little to save.
+2. **What does a wrong routing decision cost?** Sending a hard task to a weak model produces a wrong answer, then a retry or a human fix. That cost does not appear on the model bill.
+
+The only reliable method is to replay a sample of your own traffic through both configurations and score the outputs.
+
+## Building the same controls today
+
+You do not need to wait for the preview. The two controls are simple enough to implement at your own gateway layer, and doing so gives you a fallback if the managed version does not fit.
+
+A budget guard, sketched with an in-memory store (use Redis or a database in production):
+
+```typescript
+type Budget = { limitUsd: number; spentUsd: number; resetAt: number };
+
+const budgets = new Map<string, Budget>();
+
+export function checkBudget(principal: string, estimatedUsd: number) {
+  const b = budgets.get(principal);
+  if (!b) throw new Error(`No budget configured for ${principal}`);
+  if (Date.now() > b.resetAt) {
+    b.spentUsd = 0;
+    b.resetAt = Date.now() + 24 * 60 * 60 * 1000;
+  }
+  if (b.spentUsd + estimatedUsd > b.limitUsd) {
+    throw new Error(
+      `Budget exceeded for ${principal}: remaining $${(b.limitUsd - b.spentUsd).toFixed(2)}`
+    );
+  }
+}
+
+export function recordSpend(principal: string, actualUsd: number) {
+  const b = budgets.get(principal);
+  if (b) b.spentUsd += actualUsd;
+}
+```
+
+Two details matter. Fail closed when no budget is configured, so a new service cannot bypass the control by omission. And check against an estimate before the call, then record the actual cost from the usage metadata afterward.
+
+A conservative router, starting from rules rather than a learned classifier:
+
+```typescript
+type Tier = "small" | "large";
+
+export function pickTier(req: {
+  task: "classify" | "extract" | "rewrite" | "code" | "plan";
+  inputTokens: number;
+}): Tier {
+  if (req.task === "code" || req.task === "plan") return "large";
+  if (req.inputTokens > 20_000) return "large";
+  return "small";
+}
+```
+
+Rules like these are crude, but they are explainable and testable. Log the tier chosen with each request, and sample outputs from the small tier for review. Move to a managed or learned router only when the logs show where the rules are wrong.
+
+## Where caps help and where they do not
+
+A cap is a blunt instrument, and that is its value: it bounds the worst case. A runaway agent loop hits a dollar ceiling instead of your monthly budget. But a cap does not tell you why spend rose. Pair it with:
+
+- **Per-run limits** on tool calls and tokens, so one loop is stopped early.
+- **Cost attribution** by agent, team and feature, so a rising bill points at an owner.
+- **Alerts before the cap**, for example at 70 and 90 percent, so that being blocked is not the first signal.
+
+Also decide in advance what a blocked request does to the user. For an internal tool, an error is fine. For a customer-facing flow, you may prefer a degraded response from a cheaper model over a hard failure.
+
+## Our recommendation
+
+- If you run agents on Bedrock, request preview access and test caps on a non-critical team first.
+- Before trusting any routing claim, replay real traffic and measure quality, not only cost.
+- Implement a minimal budget guard and per-run limits yourself now. They are a few dozen lines, and they protect you regardless of provider.
+- Track cost per completed task, not cost per token. A cheaper model that needs two attempts may not be cheaper.
+
+Cost control for LLM workloads is turning into the same discipline as cloud cost control: budgets, attribution and guardrails, applied early. The managed features are welcome, but the habits are what keep a bill predictable.
