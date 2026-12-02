@@ -1,0 +1,91 @@
+---
+title: "Claude On-Premises via AWS AI Factories, and Managed Agents on Bedrock: What Regulated Teams Should Check"
+description: "AWS and Anthropic announced Claude running inside customer data centers through AI Factories, plus Claude Managed Agents for Amazon Bedrock in preview. A practical look at data residency, what stays where, and the questions to ask before committing."
+date: "2026-12-03"
+status: "published"
+tags: ["Claude", "AWS", "Bedrock", "AI Agents", "Data Residency"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-on-premises-aws-ai-factories-managed-agents-bedrock-2026-12-03"
+---
+
+For companies in finance, healthcare, government and similar sectors, the usual blocker for adopting hosted LLMs is not model quality. It is where the data goes. At re:Invent 2026, AWS and Anthropic announced two related things that address this from different directions: Claude running inside a customer's own data center through AWS AI Factories, and Claude Managed Agents for Amazon Bedrock, available in preview.
+
+This post is based on press coverage of the announcement. Pricing and a general availability date for the on-premises models were not published as far as we can tell, so treat the points below as a checklist for evaluation rather than a purchasing guide.
+
+## What was announced
+
+**Claude on-premises.** AWS deploys and operates an AI Factory in the customer's facility. The customer supplies space and power. Coverage lists Opus, Sonnet, Haiku and Fable as the available models, with Fable's availability varying by geography. The model weights and inference run on hardware inside your building, operated by AWS under security requirements set by Anthropic.
+
+**Claude Managed Agents for Amazon Bedrock.** This is a managed agent service. Bedrock runs the agent harness, calls the model, and stores session history and memory until the customer deletes them. The agent's tools, files and code run in the customer's own AWS account. Amazon calls this a preview, and Anthropic lists it as a beta. One report mentions 14 regions and no charge beyond model usage during preview; we could not confirm that elsewhere.
+
+## The detail that matters most
+
+The two offerings are easy to conflate, and they have different residency properties. One critical analysis points out that Managed Agents runs in Amazon's cloud, not inside an AI Factory. So a company that puts the model on-premises for residency reasons could still have agent session history and memory stored in AWS regions.
+
+If your requirement is that prompts and conversation state never leave your facility, you need to confirm for each component where it runs and where it stores data. Do not infer it from the combined announcement.
+
+## A residency checklist
+
+Use this per workload, not per vendor:
+
+| Data | Question | Why it matters |
+|---|---|---|
+| Prompts and completions | Processed on-premises or in a region? | Core residency requirement |
+| Session history | Where stored, how long, who can delete? | Often retained longer than expected |
+| Agent memory | Same questions | Memory can contain summaries of sensitive content |
+| Tool calls and files | Which account and network? | Tools touch your real systems |
+| Logs and telemetry | What leaves the facility? | Often overlooked |
+| Model updates | How are new versions delivered and validated? | Operational and change-control impact |
+
+## Architecture notes for a hybrid setup
+
+A realistic design for a regulated team is not all-or-nothing. A reasonable split:
+
+- **Sensitive workloads** (customer records, internal documents) go to the on-premises models.
+- **Non-sensitive workloads** (public documentation Q&A, code assistance on open-source code) use hosted models, which are cheaper and faster to update.
+- A routing layer decides, based on a data classification label attached to each request, not on the model's own judgment.
+
+```typescript
+type Classification = "public" | "internal" | "restricted";
+
+interface ModelEndpoint {
+  name: string;
+  location: "on-prem" | "cloud";
+}
+
+const endpoints: Record<Classification, ModelEndpoint> = {
+  public: { name: "hosted-sonnet", location: "cloud" },
+  internal: { name: "hosted-sonnet", location: "cloud" },
+  restricted: { name: "onprem-sonnet", location: "on-prem" },
+};
+
+export function selectEndpoint(label: Classification): ModelEndpoint {
+  const ep = endpoints[label];
+  if (!ep) throw new Error(`Unknown classification: ${label}`);
+  return ep;
+}
+```
+
+The important property is that the classification comes from the data source, such as the table or document store the content was read from, and not from the prompt. A user cannot talk their way into a different route.
+
+## Questions to ask before committing
+
+1. **Cost.** Pricing for AI Factories was not part of the announcement. Hardware, operations and model licensing need a full quote before any comparison with hosted usage.
+2. **Model currency.** On-premises models may trail hosted ones. How quickly do new versions arrive, and can you pin a version for validation?
+3. **Capability parity.** Do agent features such as tool use and long context work the same on-premises?
+4. **Support model.** Who responds when inference fails at 02:00 inside your facility, AWS or your team?
+5. **Exit.** If you leave, how do you export session data and memory?
+
+## Our view
+
+On-premises Claude removes one of the biggest objections regulated organizations raise, and it is a sign that frontier model vendors expect to serve environments they cannot host themselves. But the announcement is early, and the gap between "available" and "approved by your compliance team" is usually months.
+
+Practical next steps for teams that care about this:
+
+- Write down your actual residency requirements per data class before talking to vendors.
+- Prototype with hosted models and a classification-aware routing layer now, so switching an endpoint later is a configuration change.
+- Ask for written answers to the checklist above, especially for Managed Agents.
+- Keep the evaluation honest: measure quality on your own tasks, on the models you would actually run.
+
+Deployment location is becoming a design parameter for LLM systems, alongside model choice and cost. Building the routing and classification layer early is useful whichever option you end up choosing.

@@ -1,0 +1,91 @@
+---
+title: "AWS AI Factories로 Claude를 On-premises 운영, Bedrock Managed Agents까지: 규제 산업이 확인할 점"
+description: "AWS와 Anthropic이 AI Factories를 통해 고객 Data Center 안에서 Claude를 구동하는 구성과 Preview 상태의 Claude Managed Agents for Amazon Bedrock을 발표했습니다. Data Residency 관점에서 무엇이 어디에 남는지, 도입 전 확인할 질문을 정리합니다."
+date: "2026-12-03"
+status: "published"
+tags: ["Claude", "AWS", "Bedrock", "AI Agents", "Data Residency"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-on-premises-aws-ai-factories-managed-agents-bedrock-2026-12-03"
+---
+
+금융, 의료, 공공 같은 산업에서 Hosted LLM 도입을 막는 가장 큰 이유는 Model 품질이 아니라 데이터가 어디로 가느냐입니다. re:Invent 2026에서 AWS와 Anthropic은 이 문제를 서로 다른 방향에서 다루는 두 가지를 발표했습니다. AWS AI Factories를 통해 고객 자신의 Data Center 안에서 Claude를 구동하는 구성, 그리고 Preview로 제공되는 "Claude Managed Agents for Amazon Bedrock"입니다.
+
+이 글은 발표에 관한 보도를 바탕으로 합니다. On-premises 버전의 가격과 일반 제공 시기는 확인되는 범위에서 공개되지 않았습니다. 구매 가이드가 아니라 평가용 Checklist로 읽으시기 바랍니다.
+
+## 발표 내용
+
+**On-premises Claude.** AWS가 고객 시설 안에 AI Factory를 구축·운영하고, 고객은 설치 공간과 전력을 제공합니다. 보도에 따르면 사용 가능한 Model은 Opus, Sonnet, Haiku, Fable이며, Fable은 지역별로 제공 여부가 다릅니다. Model과 Inference는 건물 안의 Hardware에서 동작하며, Anthropic이 정한 보안 요건 아래에서 AWS가 운영합니다.
+
+**Claude Managed Agents for Amazon Bedrock.** Managed Agent Service입니다. Bedrock이 Agent Harness를 실행하고 Model을 호출하며, Session 기록과 Memory를 고객이 삭제할 때까지 저장합니다. Agent의 Tool, File, Code는 고객 자신의 AWS Account 안에서 동작합니다. Amazon은 Preview, Anthropic은 Beta로 표기합니다. Preview 기간에 14개 Region에서 Model 사용료 외 추가 요금이 없다는 보도가 한 건 있으나 다른 곳에서는 확인하지 못했습니다.
+
+## 가장 중요한 차이
+
+이 둘은 혼동하기 쉽고 Residency 특성이 다릅니다. 한 비판적 분석은 Managed Agents가 AI Factory 안이 아니라 Amazon의 Cloud에서 동작한다고 지적합니다. 즉 Residency 때문에 Model을 On-premises에 둔 기업이라도, Agent의 Session 기록과 Memory는 AWS Region에 저장될 수 있습니다.
+
+Prompt와 대화 상태가 시설 밖으로 나가면 안 된다는 것이 요건이라면, 구성 요소마다 "어디서 실행되고 어디에 데이터를 저장하는가"를 확인해야 합니다. 함께 발표되었다고 해서 추측으로 넘어가서는 안 됩니다.
+
+## Residency 확인 Checklist
+
+Vendor 단위가 아니라 Workload 단위로 사용하십시오.
+
+| 데이터 | 확인 사항 | 이유 |
+|---|---|---|
+| Prompt와 응답 | On-premises 처리인가, Region 처리인가 | Residency 요건의 핵심 |
+| Session 기록 | 저장 위치, 기간, 삭제 권한 | 예상보다 오래 보관되기 쉬움 |
+| Agent Memory | 동일 | 민감한 내용의 요약이 포함될 수 있음 |
+| Tool 호출과 File | 어느 Account, 어느 Network인가 | 실제 시스템에 닿는 부분 |
+| Log와 Telemetry | 시설 밖으로 나가는 것은 무엇인가 | 놓치기 쉬움 |
+| Model 업데이트 | 새 Version의 배포와 검증 방식 | 운영과 변경 관리에 영향 |
+
+## Hybrid 구성 설계 메모
+
+규제 산업 팀에게 현실적인 설계는 전부 On-premises 혹은 전부 Cloud의 양자택일이 아닙니다. 예를 들면 다음과 같이 나눌 수 있습니다.
+
+- **민감한 Workload**(고객 데이터, 사내 문서)는 On-premises Model로.
+- **민감하지 않은 Workload**(공개 문서 Q&A, 오픈소스 Code 지원)는 더 저렴하고 업데이트가 빠른 Hosted Model로.
+- 어느 쪽으로 보낼지는 Routing 계층이 요청에 붙은 데이터 분류 Label로 결정합니다. Model 자신의 판단에 맡기지 않습니다.
+
+```typescript
+type Classification = "public" | "internal" | "restricted";
+
+interface ModelEndpoint {
+  name: string;
+  location: "on-prem" | "cloud";
+}
+
+const endpoints: Record<Classification, ModelEndpoint> = {
+  public: { name: "hosted-sonnet", location: "cloud" },
+  internal: { name: "hosted-sonnet", location: "cloud" },
+  restricted: { name: "onprem-sonnet", location: "on-prem" },
+};
+
+export function selectEndpoint(label: Classification): ModelEndpoint {
+  const ep = endpoints[label];
+  if (!ep) throw new Error(`Unknown classification: ${label}`);
+  return ep;
+}
+```
+
+중요한 점은 분류가 Prompt가 아니라 데이터의 출처(읽어 온 Table이나 문서 Store)에서 정해진다는 것입니다. 사용자가 말로 설득해 다른 경로로 보낼 수는 없습니다.
+
+## 결정 전에 물어볼 것
+
+1. **비용.** AI Factories의 가격은 발표에 포함되지 않았습니다. Hosted 사용량과 비교하려면 Hardware, 운영, Model 라이선스를 포함한 정식 견적이 필요합니다.
+2. **Model 최신성.** On-premises Model은 Hosted보다 뒤처질 수 있습니다. 새 Version은 얼마나 빨리 제공되며, 검증을 위해 Version을 고정할 수 있는가?
+3. **기능 동등성.** Tool 사용, 긴 Context 같은 Agent 기능이 On-premises에서도 동일하게 동작하는가?
+4. **지원 체계.** 시설 안에서 새벽 2시에 Inference가 멈추면 대응하는 쪽은 AWS인가 자사인가?
+5. **Exit 전략.** 사용을 중단할 때 Session 데이터와 Memory를 어떻게 Export하는가?
+
+## webhani의 견해
+
+On-premises Claude는 규제 산업이 제기하는 가장 큰 우려 중 하나를 덜어 주며, Frontier Model 벤더가 직접 호스팅할 수 없는 환경까지 공급하려 한다는 신호입니다. 다만 발표는 아직 초기이고, "사용 가능"에서 "자사 컴플라이언스 부서 승인"까지는 보통 수개월이 걸립니다.
+
+관심 있는 팀이 취할 현실적인 다음 단계는 다음과 같습니다.
+
+- Vendor와 이야기하기 전에 데이터 분류별 실제 Residency 요건을 먼저 문서화합니다.
+- Hosted Model과 분류 기반 Routing 계층으로 지금 Prototype을 만듭니다. 나중에 Endpoint 전환이 설정 변경으로 끝납니다.
+- 위 Checklist에 대한 서면 답변을 요청합니다. 특히 Managed Agents에 대해서입니다.
+- 평가는 정직하게 합니다. 실제로 운영할 Model로, 자사 Task의 품질을 측정합니다.
+
+배포 위치는 Model 선택, 비용과 함께 LLM 시스템의 설계 Parameter가 되어 가고 있습니다. Routing과 분류 계층을 일찍 만들어 두면 어떤 선택지를 고르든 도움이 됩니다.
