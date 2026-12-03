@@ -1,0 +1,88 @@
+---
+title: "AWS Project C2: LLM과 Automated Reasoning으로 Test가 놓치는 Bug를 찾는 방식"
+description: "AWS가 re:Invent 2026에서 Project Code Confidence(Project C2)를 공개했습니다. LLM과 Automated Reasoning을 결합해 동시성 및 Thread Safety Bug를 찾는 접근입니다. AI가 작성한 Code를 다루는 Team에 주는 의미와 지금 바로 적용할 수 있는 방법을 정리합니다."
+date: "2026-12-04"
+status: "published"
+tags: ["AWS", "AI", "Testing", "Automated Reasoning", "Code Quality"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-project-c2-automated-reasoning-llm-bug-finding-2026-12-04"
+---
+
+AWS는 re:Invent 2026에서 Project Code Confidence, 줄여서 Project C2를 공개했습니다. AWS 설명에 따르면 LLM과 Automated Reasoning(수학적 논리로 Code의 동작을 증명하거나 반증하는 기법)을 결합한 System입니다. 널리 쓰이는 오픈소스 22개 Project에서 800건 이상의 Bug를 찾았고, 수정안을 Maintainer에게 전달했다고 보고했습니다. 보도에서는 Rust 기반 Profiling Library 하나에서 Thread Safety Bug 9건이 나온 사례가 언급됩니다.
+
+현재는 일반 제공(GA) 상태가 아닙니다. 우선 일부 고객에게 제공되며, 가격이나 GA 일정은 공개되지 않았습니다. 800건이라는 수치도 AWS 자체 Test 결과이며 저희가 독립적으로 검증한 것은 아닙니다. 따라서 이 글은 C2 도입 여부보다는 "기계가 작성한 Code를 어떻게 검토할 것인가"에 대한 설계상의 시사점에 초점을 둡니다.
+
+## LLM만으로는 동시성 Review가 약한 이유
+
+LLM이 Diff를 검토할 때는 null Check 누락, File Handle Leak, 명백히 잘못된 조건처럼 국소적인 문제를 잘 찾습니다. Race Condition은 다릅니다. Diff 텍스트에 함께 나타나지 않는 "연산 순서의 조합"에 의존하기 때문입니다. 모든 줄이 올바르게 보이는 Code도 두 Thread가 동시에 도달했을 때의 동작을 Model이 잘못 판단할 수 있습니다.
+
+Test에도 같은 사각지대가 있습니다. 1만 번 통과한 Test는 100만 번에 한 번, 특정 Interleaving에서만 나타나는 Bug에 대해 거의 아무것도 보장하지 않습니다.
+
+Automated Reasoning은 반대 방향에서 접근합니다. 실행을 무작위로 샘플링하는 대신, Code Model 범위 안에서 가능한 모든 실행을 대상으로 추론합니다. 대가는 지켜야 할 속성을 정확히 기술해야 한다는 점이며, 여기서 LLM이 역할을 합니다.
+
+## AWS가 설명하는 흐름
+
+AWS 설명과 보도를 바탕으로 정리하면 흐름은 대략 다음과 같습니다.
+
+1. Code와 Documentation을 읽고 Code가 해야 할 일을 추론합니다.
+2. Code가 그 기대를 만족한다는 증명을 시도합니다.
+3. 증명에 실패하면 구체적인 반례를 만들고, 이를 재현하는 Test를 작성합니다.
+4. 심각도를 평가하고 수정안을 제안합니다.
+
+흥미로운 점은 역할 분담입니다. LLM은 모호한 의도("이 Cache는 Thread 간에 공유해도 안전하다")를 검증 가능한 주장으로 바꿉니다. 추론 Engine은 그 주장이 성립하는지 판정합니다. 증명 실패는 실행 가능한 Test로 출력되므로, Model의 "경합이 있어 보입니다"라는 의견보다 훨씬 반박하기 어렵습니다.
+
+## C2 없이 지금 할 수 있는 것
+
+새 Service가 없어도 아이디어는 가져올 수 있습니다.
+
+**불변 조건을 명시합니다.** 항상 참이어야 하는 조건을 가능하면 Code로 표현합니다. Rust나 Go Service라면 어떤 Type이 설계상 `Send`/`Sync`인지, 어떤 Mutex가 어떤 Field를 보호하는지 기록합니다.
+
+```go
+// Account balances are guarded by mu. Every read or write of balance
+// must hold mu. Transfer must always lock the lower ID first.
+type Account struct {
+	ID      int64
+	mu      sync.Mutex
+	balance int64
+}
+
+func Transfer(a, b *Account, amount int64) {
+	first, second := a, b
+	if b.ID < a.ID {
+		first, second = b, a
+	}
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	second.mu.Lock()
+	defer second.mu.Unlock()
+
+	a.balance -= amount
+	b.balance += amount
+}
+```
+
+위와 같은 주석은 LLM Reviewer든 사람이든 Code와 대조해 검증할 수 있는 "의도"입니다. 이것이 없으면 둘 다 추측에 의존하게 됩니다.
+
+**반례를 회귀 Test로 만듭니다.** Race Detector나 Review에서 문제의 Interleaving이 발견되면 그것을 강제하는 Test를 Commit합니다. Go의 `-race`, Rust의 `loom`, Java의 `jcstress`가 이 목적에 쓰입니다. 결정적인 Test가 있는 Bug는 다시 나타나기 어렵습니다.
+
+**저렴한 Detector를 CI에서 실행합니다.** Race Detector, Sanitizer(ThreadSanitizer, AddressSanitizer), Rust unsafe Code용 Miri는 성숙한 도구이며 Pull Request마다 실행할 수 있습니다. 증명에는 미치지 못하지만, Model만의 Review가 놓치는 문제의 상당 부분을 잡아냅니다.
+
+## AI 지원 개발에 주는 시사점
+
+Coding Agent를 쓰는 Team은 Reviewer가 꼼꼼히 읽을 수 있는 양보다 많은 Code를 매주 생성합니다. 동시성 Code에서는 이 격차가 가장 크게 문제가 됩니다. 장애가 Diff가 아니라 부하가 걸린 Production에서 나타나기 때문입니다.
+
+webhani의 관점에서 C2 발표는 Vendor와 무관하게 채택할 가치가 있는 Pattern을 보여 줍니다. Model을 정확성의 최종 판정자로 두지 않는 것입니다. Model에게는 주장과 반례를 제안하게 하고, 판정은 결정적인 Tool이나 Test에 맡깁니다. 그러면 Model은 잘하는 역할에 머물고, 최종 판단은 설득으로 바뀌지 않는 곳에 놓입니다.
+
+다음 Sprint에서 시도할 수 있는 구체적인 방안은 다음과 같습니다.
+
+- 공유 가변 상태가 있는 Service의 CI에 Race Detector 또는 Sanitizer Job을 추가합니다.
+- Agent가 작성한 동시성 변경에는 변경 없이는 실패하는 Test를 필수로 요구합니다.
+- Lock, Channel, Atomic을 도입하는 곳 가까이에 불변 조건을 짧게 기록합니다.
+- AWS를 포함한 Vendor의 Bug 건수는 Benchmark가 아니라 자사 Codebase에서 확인해야 할 주장으로 취급합니다.
+
+Project C2가 더 넓게 제공되면, 동시성 장애 이력이 있는 Service에서 평가해 볼 가치가 있습니다. 그때까지는 위의 기법이 대부분의 Team에게 더 확실한 성과를 줍니다.
+
+## 참고
+
+- AWS re:Invent 2026 발표 및 Project C2 관련 보도(Amazon, eWeek, The Next Web), 2026년 12월 기준.

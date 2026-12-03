@@ -1,0 +1,66 @@
+---
+title: "Docker Cloud Sandboxes와 Kits: 이식 가능한 Agent Sandbox 사양이 바꾸는 것"
+description: "Docker Cloud Sandboxes는 Coding Agent를 관리형 Infrastructure의 microVM에서 실행하고, Kits 사양은 Agent, Tool, Access Rule을 하나의 OCI Image로 묶습니다. Agent Workload를 노트북 밖으로 옮기기 전에 무엇을 평가해야 하는지 정리합니다."
+date: "2026-12-04"
+status: "published"
+tags: ["Docker", "AI", "Security", "DevOps", "Containers"]
+thumbnail: ""
+author: "webhani"
+slug: "docker-cloud-sandboxes-kits-coding-agent-isolation-2026-12-04"
+---
+
+Docker는 AI Agent 중심으로 포지셔닝을 바꾸고 있으며, 최근 보도에서는 새로운 Brand Identity도 공개했습니다. 다만 Engineering Team에게 더 중요한 것은 2026년 9월 24일 WeAreDevelopers North America에서 발표된 Docker Cloud Sandboxes입니다. 로컬 Sandbox를 Docker 관리형 Cloud Infrastructure로 확장한 것이며, Kits라는 사양이 함께 제공됩니다. 이 글에서는 발표 내용, 남은 의문점, 그리고 저희가 어떻게 평가할지를 정리합니다.
+
+제품 동작에 관한 서술은 모두 Docker의 Press Release에 근거합니다. 저희가 Cloud Sandboxes를 직접 실행해 본 것은 아니므로, 성능 수치는 Vendor의 주장으로 받아들이시기 바랍니다.
+
+## Docker가 발표한 내용
+
+Press Release에 따르면 Cloud Sandboxes는 Docker 로컬 Sandbox와 동일한 CLI, Trust Model, microVM 격리를 사용하며 Docker가 관리하는 Cloud Infrastructure에서 실행됩니다. 나열된 기능은 다음과 같습니다.
+
+- 개발자의 노트북을 닫은 뒤에도, 수 시간 무인 실행을 포함해 Agent가 계속 동작합니다.
+- Workflow를 로컬 또는 Web에서 시작해 Cloud로 옮길 수 있습니다.
+- Sandbox는 Docker 설명으로 "수백 밀리초" 수준에서 부팅됩니다.
+- Secret, Policy, MCP Gateway, Agent 설정이 내장되어 있습니다.
+- Compute는 1~16 vCPU로 확장됩니다.
+- 로컬과 Cloud에서 같은 Command를 사용할 수 있습니다.
+
+다른 한 축이 Kits입니다. Agent, 그 Tool, 접근 가능한 범위에 대한 Rule을 하나의 Artifact로 패키징하는 Open 사양입니다. Kits는 표준 OCI Image이며 Access Rule이 Image 안에 포함되고 mixin으로 조합됩니다. Docker는 이 사양을 CNCF에 제출할 계획이라고 밝혔고, 사양은 `github.com/docker/sandbox-kit-spec`에 공개되어 있습니다.
+
+## 패키징 발상이 중요한 이유
+
+Agent 격리 자체는 새롭지 않습니다. 이미 많은 Team이 Container, VM, 일회용 Cloud Instance에서 Agent를 실행합니다. 반복되는 문제는 Rule이 다른 곳에 있다는 것입니다. Wiki 페이지, Shell Script, 누군가 한 번 클릭해서 통과시킨 권한 Prompt 같은 것들입니다. 환경이 노트북에서 CI, 공유 Server로 옮겨 가면 Rule은 함께 이동하지 않습니다.
+
+Agent, Tool, Access Policy를 하나의 OCI Image에 넣으면 Review의 단위가 바뀝니다. 이미 쓰고 있는 Registry Tooling으로 서명, Scan, Digest 고정, Version 간 Diff가 가능합니다. 보안 담당자는 "이 Kit가 무엇을 허용하는가?"라는 질문에 대화가 아니라 Artifact에서 답을 얻을 수 있습니다.
+
+여기까지는 주장입니다. 사양이 실제 Policy를 표현할 만큼 충분한지는 Press Release만으로는 판단할 수 없습니다.
+
+## 도입 전에 평가할 항목
+
+**격리 경계.** microVM은 Agent가 Host와 Kernel을 공유하지 않으므로 일반 Container보다 강한 경계를 제공합니다. Sandbox에 무엇이 Mount되는지, 기본으로 허용되는 Outbound 통신은 무엇인지, Secret이 어떻게 주입되는지 확인하십시오. 경계가 강해도 기본 Egress가 넓으면 정보는 유출됩니다.
+
+**Data 위치와 Code 노출.** Agent를 Docker 관리형 Infrastructure로 옮기면 Source Code와 Context가 사내 Network 밖으로 나갑니다. 계약상 제약이 있는 고객사에는 도입 장벽이 될 수 있습니다. Compute가 어디에서 실행되는지, Session 종료 후 무엇이 보관되는지 확인하십시오.
+
+**Policy 표현력.** 현실적인 Rule 몇 가지를 시험해 보십시오. 특정 Repository에 대한 읽기 전용 접근, 단일 Directory에 대한 쓰기, 허용 목록에 있는 Package Registry 외 Outbound 금지 등입니다. 필요한 Rule을 쓸 수 없다면 이식성은 탁상공론입니다.
+
+**비용 Model.** 장시간 무인 Agent는 작업 중에도 대기 중에도 Compute를 소모합니다. Session 과금 방식을 확인하고, 폭주 Loop에 대한 한도를 설정하십시오.
+
+**Lock-in.** CNCF 제출 예정인 Open 사양은 좋은 신호지만, 이식성은 다른 Runtime이 구현하느냐에 달려 있습니다. Kits를 전제로 설계하기 전에 두 번째 구현이 있는지 확인하십시오.
+
+## 현실적인 Pilot
+
+이미 노트북에서 Coding Agent를 쓰는 Team이라면 위험이 낮은 진행 방법은 다음과 같습니다.
+
+1. 민감하지 않은 Repository 하나와 의존성 업데이트나 Test 생성 같은 반복 작업 하나를 고릅니다.
+2. 먼저 로컬 Sandbox에서 실행하고, 실제로 필요했던 Access Rule을 기록합니다.
+3. 그 Rule을 Kit로 표현하고 같은 작업을 Cloud Sandbox에서 실행합니다.
+4. 결과, 실제 소요 시간, 비용, 그리고 Policy가 차단한 Agent의 시도를 비교합니다. 차단된 시도가 가장 유익한 출력입니다.
+
+차단 기록이 비어 있다면 작업이 너무 쉬워서 알 수 있는 것이 없었을 수 있습니다. 길다면, 실제 자격 증명을 가진 Agent가 같은 시도를 하기 전에 Policy에 무엇이 필요한지 알게 된 것입니다.
+
+## webhani의 견해
+
+Agent 격리는 "Container에서 실행하고 잘 되기를 바라는" 단계에서, 패키징되고 Review 가능한 Artifact로 옮겨 가고 있습니다. 이 방향은 Vendor와 무관하게 옳다고 봅니다. Docker의 Kits가 공통 Format이 될지는 Docker 밖에서의 채택에 달려 있습니다. 그때까지 길러야 할 습관은 같습니다. Access Rule을 문서로 적고, Agent 가까이에 두고, Code처럼 Review하는 것입니다.
+
+## 참고
+
+- Docker Press Release, "Docker Launches Cloud Sandboxes, Extending Secure AI Agent Isolation Beyond the Laptop" (2026년 9월 24일).

@@ -1,0 +1,66 @@
+---
+title: "Docker Cloud Sandboxes and Kits: What a Portable Agent Sandbox Spec Changes"
+description: "Docker's Cloud Sandboxes run coding agents in microVMs on managed infrastructure, and the Kits spec packages an agent, its tools, and its access rules as one OCI image. A practical look at what to evaluate before moving agent workloads off laptops."
+date: "2026-12-04"
+status: "published"
+tags: ["Docker", "AI", "Security", "DevOps", "Containers"]
+thumbnail: ""
+author: "webhani"
+slug: "docker-cloud-sandboxes-kits-coding-agent-isolation-2026-12-04"
+---
+
+Docker has been repositioning around AI agents, and in recent news coverage it also showed a new brand identity. The product that matters more to engineering teams is Docker Cloud Sandboxes, announced on September 24, 2026 at WeAreDevelopers North America. It extends Docker's local sandboxes to managed cloud infrastructure and comes with a specification called Kits. This post looks at what the announcement says, which questions it leaves open, and how we would evaluate it.
+
+Everything below about product behavior comes from Docker's press release. We have not run Cloud Sandboxes ourselves, so treat the performance figures as vendor claims.
+
+## What Docker announced
+
+According to the press release, Cloud Sandboxes use the same CLI, trust model, and microVM isolation as Docker's local sandboxes, but run on Docker-managed cloud infrastructure. The listed capabilities:
+
+- Agents keep running after the developer's laptop is closed, including unattended for hours.
+- A workflow can start locally or on the web and move to the cloud.
+- Sandboxes boot in what Docker describes as the low hundreds of milliseconds.
+- Secrets, policy, MCP gateways, and agent configuration are built in.
+- Compute scales from 1 to 16 vCPUs.
+- The same commands work locally and in the cloud.
+
+The second half is Kits: an open specification for packaging an agentic sandbox (the agent, its tools, and the rules about what it may touch) as a single artifact. Kits are standard OCI images, access rules travel inside them, and they compose from mixins. Docker says it will submit the spec to the CNCF. The spec is hosted at `github.com/docker/sandbox-kit-spec`.
+
+## Why the packaging idea is the interesting part
+
+Isolation for agents is not new. Teams already run agents in containers, VMs, or throwaway cloud instances. The recurring problem is that the rules live somewhere else: a wiki page, a shell script, a permission prompt someone clicked through once. When the environment moves from a laptop to CI to a shared server, the rules do not move with it.
+
+Putting the agent, its tools, and its access policy in one OCI image changes the unit of review. You can sign it, scan it, pin it by digest, and diff it between versions, using the registry tooling you already have. A security reviewer can ask "what does this Kit allow?" and get an answer from an artifact, not from a conversation.
+
+That is the claim; whether the spec is expressive enough for real policies is something we cannot judge from a press release.
+
+## What to evaluate before adopting
+
+**Isolation boundary.** MicroVMs give a stronger boundary than plain containers because the agent does not share a kernel with the host. Verify what is mounted into the sandbox, what network egress is allowed by default, and how secrets are injected. A strong boundary with broad default egress still leaks.
+
+**Data residency and code exposure.** Moving agents to Docker-managed infrastructure means source code and context leave your network. For clients with contractual restrictions, this may be a blocker. Ask where the compute runs and what is retained after a session ends.
+
+**Policy expressiveness.** Test a few realistic rules: read-only access to one repository, write access to a single directory, no outbound traffic except an allowlist of package registries. If the policy language cannot express what you need, the portability is academic.
+
+**Cost model.** Long-running unattended agents consume compute while they work and while they wait. Check how sessions are metered, and set limits for runaway loops.
+
+**Lock-in.** An open spec headed for the CNCF is a good sign, but portability depends on whether other runtimes implement it. Check for a second implementation before you design around Kits.
+
+## A reasonable pilot
+
+For teams already using coding agents on laptops, a low-risk pilot looks like this:
+
+1. Pick one non-sensitive repository and one repetitive task, such as dependency updates or test generation.
+2. Run it in a local sandbox first and write down the access rules you actually needed.
+3. Express those rules as a Kit and run the same task in a Cloud Sandbox.
+4. Compare results, wall-clock time, cost, and anything the agent tried to do that the policy blocked. The blocked attempts are the most informative output.
+
+If the blocked-attempt log is empty, your task may be too easy to tell you anything. If it is long, you have learned what your policy needs before an agent with real credentials finds out.
+
+## Our view
+
+Agent isolation is moving from "run it in a container and hope" to a packaged, reviewable artifact. That direction is right regardless of vendor. Whether Docker's Kits become the common format depends on adoption outside Docker. In the meantime, the habit worth building is the same: write the access rules down, keep them next to the agent, and review them like code.
+
+## Sources
+
+- Docker press release, "Docker Launches Cloud Sandboxes, Extending Secure AI Agent Isolation Beyond the Laptop" (September 24, 2026).

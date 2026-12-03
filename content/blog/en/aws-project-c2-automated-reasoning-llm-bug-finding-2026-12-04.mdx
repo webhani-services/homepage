@@ -1,0 +1,88 @@
+---
+title: "AWS Project C2: Pairing LLMs with Automated Reasoning to Find the Bugs Tests Miss"
+description: "At re:Invent 2026 AWS introduced Project Code Confidence (Project C2), which combines LLMs with automated reasoning to find concurrency and thread-safety bugs. What the approach means for teams that ship AI-written code, and how to apply the same ideas today."
+date: "2026-12-04"
+status: "published"
+tags: ["AWS", "AI", "Testing", "Automated Reasoning", "Code Quality"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-project-c2-automated-reasoning-llm-bug-finding-2026-12-04"
+---
+
+At re:Invent 2026, AWS introduced Project Code Confidence, shortened to Project C2. AWS describes it as a system that combines large language models with automated reasoning, meaning mathematical logic used to prove or disprove how code behaves. AWS reports that it found more than 800 bugs across 22 popular open source projects and passed fixes to the maintainers. Coverage describes a Rust profiling library with nine thread-safety bugs as one example.
+
+The product is not generally available. AWS is opening it to selected customers first, and there is no public pricing or GA date. The 800-bug figure comes from AWS's own testing and we have not verified it independently. So this post is less about adopting C2 and more about what the design tells us about reviewing machine-written code.
+
+## Why LLM review alone falls short on concurrency
+
+An LLM reviewing a diff is good at spotting local problems: a missing null check, a leaked file handle, an obviously wrong condition. Race conditions are different. They depend on interleavings of operations that never appear together in the text of the diff. A model can read code that looks correct on every line and still be wrong about what happens when two threads reach it at once.
+
+Tests have a similar blind spot. A test that passes ten thousand times proves little about a bug that needs a specific interleaving to show up once in a million runs.
+
+Automated reasoning attacks the problem from the other side. Instead of sampling executions, it reasons about all of them within a model of the code. The cost is that you must state the property precisely, and that is where an LLM helps.
+
+## The loop AWS describes
+
+Based on AWS's description and press coverage, the workflow roughly goes like this:
+
+1. Read the code and its documentation to infer what the code is supposed to do.
+2. Try to prove that the code satisfies those expectations.
+3. When the proof fails, produce a concrete counterexample, and write a test that reproduces it.
+4. Rate severity and propose a fix.
+
+The division of labor is the interesting part. The LLM turns vague intent ("this cache is safe to share between threads") into a checkable claim. The reasoning engine decides whether the claim holds. A failed proof produces a runnable test, which is much harder to dismiss than a model saying "this looks racy".
+
+## What you can do now without C2
+
+You do not need a new service to borrow the idea. Three practices carry over.
+
+**Make invariants explicit.** Write down what must always be true, in code where possible. For a Rust or Go service, this means documenting which types are `Send`/`Sync` by design, or which mutex guards which field.
+
+```go
+// Account balances are guarded by mu. Every read or write of balance
+// must hold mu. Transfer must always lock the lower ID first.
+type Account struct {
+	ID      int64
+	mu      sync.Mutex
+	balance int64
+}
+
+func Transfer(a, b *Account, amount int64) {
+	first, second := a, b
+	if b.ID < a.ID {
+		first, second = b, a
+	}
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	second.mu.Lock()
+	defer second.mu.Unlock()
+
+	a.balance -= amount
+	b.balance += amount
+}
+```
+
+A comment like the one above is exactly the sort of intent an LLM reviewer, or a human, can check against the code. Without it, both are guessing.
+
+**Turn counterexamples into regression tests.** When a race detector or a reviewer finds an interleaving, commit a test that forces it. Go's `-race`, Rust's `loom`, and Java's `jcstress` exist for this purpose. A bug that has a deterministic test stays fixed.
+
+**Run the cheap detectors in CI.** Race detectors, sanitizers (ThreadSanitizer, AddressSanitizer), and Miri for Rust unsafe code are mature and run on every pull request. They will not match a proof, but they catch a meaningful share of what a model-only review misses.
+
+## What this means for AI-assisted development
+
+Teams using coding agents are generating more code per week than reviewers can read carefully. Concurrency code is where that gap hurts most, because the failure shows up in production under load, not in the diff.
+
+Our view at webhani is that the C2 announcement points to a pattern worth adopting regardless of vendor: do not ask a model to be the final judge of correctness. Ask it to propose claims and counterexamples, and let a deterministic tool or a test decide. That keeps the model in the role it does well, and puts the final verdict somewhere that cannot be talked out of it.
+
+Practical recommendations for the next sprint:
+
+- Add a race detector or sanitizer job to CI for any service with shared mutable state.
+- Require agent-written concurrency changes to include a test that fails without the change.
+- Keep a short invariants note next to any lock, channel, or atomic you introduce.
+- Treat vendor bug counts, including AWS's, as claims to check against your own codebase rather than benchmarks.
+
+If Project C2 reaches wider availability, it will be worth evaluating on a service with known concurrency history. Until then, the techniques above give most teams a better return than waiting.
+
+## Sources
+
+- AWS re:Invent 2026 announcements and press coverage of Project C2 (Amazon, eWeek, The Next Web), as of December 2026.
