@@ -1,0 +1,124 @@
+---
+title: "pull_request_target 기본 차단 시행: 적용 후 점검과 안전한 2-Workflow 구성"
+description: "GitHub는 2026년 12월 2일부터 대상 공개 Repository에서 pull_request_target을 기본 차단하고 있습니다. 멈춘 Workflow를 찾는 방법, Event Policy를 허용해도 되는 조건, workflow_run으로 신뢰할 수 없는 작업과 권한 작업을 분리하는 방법을 정리합니다."
+date: "2026-12-05"
+status: "published"
+tags: ["GitHub Actions", "CI/CD", "보안", "DevOps", "공급망"]
+thumbnail: ""
+author: "webhani"
+slug: "github-actions-pull-request-target-enforcement-live-audit-2026-12-05"
+---
+
+2026년 12월 2일부터 GitHub Actions는 대상 공개 Repository에서 `pull_request_target`을 기본적으로 차단하고 있습니다. Actions Event Policy로 허용된 경우는 예외입니다. 시행일은 당초 11월 2일에서 한 차례 연기되었습니다. GitHub changelog에 따르면 대상은 Free, Team, Enterprise Cloud의 공개 Repository이며, Private/Internal Repository는 대상이 아닙니다. 이미 설정해 둔 Event Policy도 그대로 유효합니다.
+
+공개 Repository를 운영하신다면 시행일은 이미 지났습니다. 이제 필요한 질문은 "무엇이 바뀌는가"가 아니라 "무엇이 멈췄고 무엇으로 대체할 것인가"입니다. 이 글에서는 짧은 점검 절차와 저희가 대안으로 사용하는 구성을 소개합니다.
+
+## 이 Trigger가 위험한 이유
+
+Fork에서 온 `pull_request` Workflow는 읽기 전용 Token으로, Secret 없이 실행됩니다. 반면 `pull_request_target`은 Base Repository의 Context에서 실행되므로 Repository의 Secret과, 기본적으로 쓰기 권한이 있는 `GITHUB_TOKEN`을 사용할 수 있습니다. Fork PR에 Label을 붙이거나 Comment를 남기는 데는 유용합니다. 하지만 PR의 코드를 Checkout하여 실행하는 순간 취약점이 됩니다. 신뢰할 수 없는 코드가 신뢰된 인증 정보로 실행되기 때문입니다.
+
+전형적인 위험 패턴은 다음과 같습니다.
+
+```yaml
+on: pull_request_target
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}   # 신뢰할 수 없는 코드
+      - run: npm ci && npm test                            # Secret이 유효한 상태로 실행
+```
+
+올해 발생한 여러 공급망 사고에서도 이 패턴의 변형이 사용되었으며, 이번 기본값 변경의 배경이기도 합니다.
+
+## 1단계: 멈춘 것 찾기
+
+Trigger를 사용하는 Workflow를 검색하고 최근 실행 내역을 확인합니다.
+
+```bash
+grep -rln "pull_request_target" .github/workflows/
+
+gh run list --workflow=<file>.yml --limit 20
+```
+
+흔한 증상은 Fork PR에 Label이 붙지 않거나, Bot Comment가 달리지 않거나, Preview Deploy가 실행되지 않는 것입니다. Enterprise Cloud에서는 evaluate mode와 policy insights로 차단 대상을 확인할 수 있지만, 그 외 조직은 위의 실행 내역에 의존해야 합니다.
+
+## 2단계: Workflow 분류
+
+해당되는 각 Workflow에 대해 한 가지만 확인합니다. PR의 코드를 Checkout하거나 실행합니까?
+
+- **아니오** (Labeler, 환영 Comment, Metadata만 읽는 stale Bot): Trigger 사용이 정당합니다. Repository 전체가 아니라 해당 Workflow 파일만 대상으로 하는 Event Policy로 허용합니다.
+- **예** (Build, Test, Lint, Preview Deploy): 허용하면 안 됩니다. 다시 설계합니다.
+
+Policy를 Workflow 파일 단위로 좁히는 것이 중요합니다. Repository 전체로 허용하면 방금 보호받게 된 위험을 다시 여는 셈입니다.
+
+## 3단계: 신뢰할 수 없는 작업과 권한 작업 분리
+
+PR 코드를 실행한 뒤 권한이 필요한 작업(Coverage Comment 게시, Preview 업로드 등)도 해야 한다면 `workflow_run`으로 연결한 두 개의 Workflow로 나눕니다.
+
+첫 번째는 Secret 없이 신뢰할 수 없는 코드를 실행하고 Artifact를 생성합니다.
+
+```yaml
+# .github/workflows/ci.yml
+name: ci
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test -- --coverage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/summary.json
+```
+
+두 번째는 Default Branch에서 실행되며 권한을 갖고, Artifact를 단순한 Data로만 취급합니다.
+
+```yaml
+# .github/workflows/ci-comment.yml
+name: ci-comment
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+permissions:
+  pull-requests: write
+  actions: read
+jobs:
+  comment:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Post summary
+        env:
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pct=$(jq -r '.total.lines.pct' summary.json)
+          gh pr comment "$PR_NUMBER" --body "Line coverage: ${pct}%"
+```
+
+안전을 지키는 규칙은 두 가지입니다. 권한이 있는 Workflow는 Artifact의 내용을 Checkout하거나 실행하지 않아야 하며, 읽어 들이는 값을 검증해야 합니다(여기서는 `jq`로 추출한 숫자를 따옴표 안의 문자열로만 사용하고 Shell 명령에 직접 삽입하지 않습니다). Artifact의 내용은 공격자가 조작할 수 있으므로 다른 사용자 입력과 똑같이 취급하십시오.
+
+## 4단계: 주변 습관 점검
+
+- 모든 Workflow 상단에 `permissions:`를 명시하고 Repository 기본값에 의존하지 않습니다.
+- PR 제목이나 Branch 이름 같은 `${{ github.event.* }}` 값을 `run:` Script에 직접 삽입하지 않습니다. `env:`로 전달하고 따옴표로 감쌉니다.
+- Secret이 유효한 Workflow에서는 서드파티 Action을 전체 Commit SHA로 고정합니다.
+- Fork 기반 Workflow에서 접근할 필요가 없는 Secret은 제거하고, 과거에 취약한 Workflow에 노출되었을 가능성이 있는 Secret은 Rotation합니다.
+
+## webhani의 의견
+
+새로운 기본값은 좋은 계기이지만 Event Policy는 설계가 아니라 임시 조치입니다. Metadata만 다루는 Workflow에 한해, 파일 단위로 좁혀서 사용하십시오. 기여자의 코드를 Build하거나 Test하는 Workflow는 2-Workflow 분리 구성으로 약간의 YAML만 추가하면 이 유형의 문제를 한꺼번에 없앨 수 있습니다. 공개 Repository가 여러 개라면 위 절차로 한 시간 정도 점검해도 대체로 전부 정리할 수 있습니다.
