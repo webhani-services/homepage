@@ -1,0 +1,124 @@
+---
+title: "pull_request_targetがデフォルトでブロックに:施行後の棚卸しと、安全な2ワークフロー構成"
+description: "GitHubは2026年12月2日から、対象の公開リポジトリでpull_request_targetをデフォルトでブロックしています。止まったワークフローの見つけ方、event policyを許可してよい条件、workflow_runで信頼できない処理と特権処理を分離する方法を解説します。"
+date: "2026-12-05"
+status: "published"
+tags: ["GitHub Actions", "CI/CD", "セキュリティ", "DevOps", "サプライチェーン"]
+thumbnail: ""
+author: "webhani"
+slug: "github-actions-pull-request-target-enforcement-live-audit-2026-12-05"
+---
+
+2026年12月2日から、GitHub Actionsは対象の公開リポジトリで`pull_request_target`をデフォルトでブロックしています。Actionsのevent policyで許可されている場合は例外です。施行日は当初の11月2日から一度延期されました。GitHubのchangelogによると、対象はFree、Team、Enterprise Cloudの公開リポジトリで、プライベート/インターナルリポジトリは対象外です。すでに設定済みのevent policyもそのまま有効です。
+
+公開リポジトリを運用しているなら、施行日はすでに過ぎています。いま必要なのは「何が変わるか」ではなく、「何が止まったか、代わりに何を使うか」です。この記事では、短い棚卸し手順と、私たちが代替として使う構成を紹介します。
+
+## このトリガーが危険な理由
+
+フォークからの`pull_request`ワークフローは、読み取り専用のトークンで、シークレットなしで動きます。一方`pull_request_target`はベースリポジトリのコンテキストで動くため、リポジトリのシークレットと、デフォルトでは書き込み権限のある`GITHUB_TOKEN`が使えます。フォークからのPRにラベルを付けたりコメントしたりするには便利です。しかし、PRのコードをチェックアウトして実行した時点で脆弱性になります。信頼できないコードが、信頼された認証情報で動くためです。
+
+典型的な危険パターンは次のとおりです。
+
+```yaml
+on: pull_request_target
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}   # 信頼できないコード
+      - run: npm ci && npm test                            # シークレットが有効な状態で実行
+```
+
+今年のサプライチェーン関連のインシデントでも、このパターンの変形が使われました。今回のデフォルト変更の背景です。
+
+## ステップ1:止まったものを探す
+
+トリガーを使っているワークフローを検索し、直近の実行を確認します。
+
+```bash
+grep -rln "pull_request_target" .github/workflows/
+
+gh run list --workflow=<file>.yml --limit 20
+```
+
+よくある症状は、フォークからのPRにラベルが付かない、botコメントが付かない、プレビューデプロイが走らない、といったものです。Enterprise Cloudではevaluate modeやpolicy insightsでブロック対象を確認できますが、それ以外の組織は上記の実行履歴に頼ることになります。
+
+## ステップ2:ワークフローを分類する
+
+該当した各ワークフローについて、1つだけ確認します。PRのコードをチェックアウトまたは実行していますか?
+
+- **していない**(ラベラー、ウェルカムコメント、メタデータだけを読むstale bot):トリガーの使い方は正当です。リポジトリ全体ではなく、そのワークフローファイルだけを対象にしたevent policyで許可します。
+- **している**(ビルド、テスト、lint、プレビューデプロイ):許可してはいけません。作り直します。
+
+policyをワークフローファイル単位に絞ることが重要です。リポジトリ全体で許可すると、せっかく守られたリスクを再び開くことになります。
+
+## ステップ3:信頼できない処理と特権処理を分ける
+
+PRのコードを実行したうえで、特権が必要な処理(カバレッジのコメント投稿、プレビューのアップロードなど)も行いたい場合は、`workflow_run`でつないだ2つのワークフローに分けます。
+
+1つ目は、シークレットなしで信頼できないコードを実行し、artifactを出力します。
+
+```yaml
+# .github/workflows/ci.yml
+name: ci
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test -- --coverage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/summary.json
+```
+
+2つ目はデフォルトブランチから実行され、権限を持ち、artifactを単なるデータとして扱います。
+
+```yaml
+# .github/workflows/ci-comment.yml
+name: ci-comment
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+permissions:
+  pull-requests: write
+  actions: read
+jobs:
+  comment:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Post summary
+        env:
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          pct=$(jq -r '.total.lines.pct' summary.json)
+          gh pr comment "$PR_NUMBER" --body "Line coverage: ${pct}%"
+```
+
+安全に保つルールは2つです。特権側のワークフローは、artifactの内容をチェックアウトも実行もしないこと。そして、読み込む値を検証することです(ここでは`jq`で取り出した数値を、引用符付きの文字列の中で使い、シェルコマンドには展開していません)。artifactの中身は攻撃者が制御できるため、他のユーザー入力と同様に扱ってください。
+
+## ステップ4:周辺の習慣も見直す
+
+- すべてのワークフローの先頭で`permissions:`を明示し、リポジトリのデフォルトに頼らない。
+- PRタイトルやブランチ名などの`${{ github.event.* }}`を`run:`スクリプトに直接埋め込まない。`env:`経由で渡し、引用符で囲む。
+- シークレットが有効なワークフローでは、サードパーティのActionをコミットSHAでピン留めする。
+- フォーク起点のワークフローから到達できる必要のないシークレットは削除し、過去に脆弱なワークフローに晒された可能性があるものはローテーションする。
+
+## webhaniの見解
+
+新しいデフォルトは良いきっかけですが、event policyは設計ではなく応急処置です。許可するのはメタデータだけを扱うワークフローに限り、ファイル単位で絞ってください。コントリビューターのコードをビルド・テストするものは、2ワークフロー構成にすれば、少しのYAML追加でこの種の問題をまとめて解消できます。公開リポジトリが複数ある場合、上記の手順で1時間ほど棚卸しすれば、たいてい全体を揃えられます。
