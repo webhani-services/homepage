@@ -1,0 +1,110 @@
+---
+title: "12월 15일 Next.js 보안 릴리스 전에 16.5로: 2주 안에 끝내는 Upgrade 계획"
+description: "12월 15일 Next.js 보안 릴리스는 16.5.x Line에만 적용됩니다. 16.4 이하를 사용하는 팀이 여유 있게 Upgrade하는 절차를 정리합니다."
+date: "2026-12-06"
+status: "published"
+tags: ["Next.js", "Security", "Vercel", "Upgrade", "Web Development"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-16-5-upgrade-before-december-15-security-release-2026-12"
+---
+
+12월 1일 Next.js 팀은 2026년 12월 15일(화)에 예정된 보안 릴리스를 사전 공지했습니다. 공지에 따르면 Next.js 자체의 취약점은 High 8건, Medium 1건, Low 1건이며, Vercel의 Next.js Integration에서도 Medium 1건이 함께 다뤄집니다. 수정은 16.5.x Line에 포함되고, 보통 1주일인 사전 공지 기간이 이번에는 2주로 늘어났습니다. Minor Version Upgrade를 검증할 시간을 주기 위해서입니다.
+
+CVE 번호와 수정 Version 같은 상세 내용은 아직 공개되지 않았고, 릴리스 당일 Advisory와 함께 공개될 예정입니다. 16.4 Backport 여부는 공지에 언급이 없으며, 2차 자료 중에는 "Backport되지 않는다"고 쓴 곳도 있습니다. 확정된 사실이 아니므로 "Backport가 없다"는 전제로 계획하는 것이 안전합니다.
+
+결론은 단순합니다. 16.4 이하를 사용 중이라면 15일 전에 16.5로 올려 두는 것이 가장 좋은 대비입니다. 그러면 당일 작업이 시간에 쫓기는 Minor Upgrade가 아니라 Patch Version 갱신으로 끝납니다.
+
+## 이번 주에 할 일
+
+### 1. 실제로 실행 중인 Version 파악
+
+Production, Staging, Preview 환경, 사내 도구, 잊힌 예전 사이트까지 포함합니다. `package.json`의 범위 표기가 아니라 실제로 해석된 Version을 확인해야 합니다.
+
+```bash
+npm ls next --all
+# monorepo인 경우
+pnpm -r list next --depth -1
+```
+
+`^16.4.0` 같은 표기는 lockfile에 따라 서로 다른 Version으로 해석될 수 있습니다. 기준은 lockfile입니다.
+
+### 2. Branch에서 16.5로 Upgrade
+
+Diff를 리뷰하기 쉽도록 정확한 Version으로 고정합니다.
+
+```bash
+npm install next@16.5.0 --save-exact
+npm install eslint-config-next@16.5.0 --save-dev --save-exact
+npm run build
+```
+
+Merge 전에 16.5 Release Notes를 읽어 보시기 바랍니다. 16 계열 Minor 릴리스에서는 이전에도 Cache 기본값이나 Build 동작이 바뀐 적이 있습니다. 화요일 당일에 알게 되면 곤란한 부분입니다.
+
+### 3. 작은 회귀 점검 목록 만들기
+
+전체 QA는 필요하지 않습니다. Next.js가 특별한 처리를 하는 Route만 확인하면 됩니다.
+
+- `use cache`, `revalidateTag`, `revalidatePath`를 사용하는 Route
+- Redirect, Rewrite, Header 설정을 하는 Middleware/Proxy
+- Server Actions (특히 인증 관련)
+- Remote Patterns를 쓰는 Image 최적화
+- `next.config`의 사용자 정의 headers/rewrites
+
+각 Route의 기대 Response를 기록하고 Preview 환경과 비교합니다. Status Code, Redirect 대상, 주요 Header를 검증하는 작은 Playwright Test면 충분하며, 이후에도 재사용할 수 있습니다.
+
+```ts
+import { test, expect } from "@playwright/test";
+
+const routes = [
+  { path: "/", status: 200 },
+  { path: "/blog", status: 200 },
+  { path: "/admin", status: 307 }, // 비인증 시 로그인으로 이동
+];
+
+for (const r of routes) {
+  test(`${r.path} responds ${r.status}`, async ({ request }) => {
+    const res = await request.get(r.path, { maxRedirects: 0 });
+    expect(res.status()).toBe(r.status);
+    expect(res.headers()["x-content-type-options"]).toBe("nosniff");
+  });
+}
+```
+
+### 4. 당일 절차와 담당자를 미리 정하기
+
+당일 작업은 기계적으로 끝나야 합니다.
+
+1. Advisory를 읽고 우리 기능이 영향을 받는지 확인합니다.
+2. Patch가 적용된 16.5.x로 갱신합니다.
+3. Preview에서 회귀 점검을 실행합니다.
+4. Deploy 후 Production의 Version을 확인합니다.
+
+담당자와 작업 시간대를 정해 두십시오. Diff가 공개되면 공격 시도가 빠르게 시작되는 경향이 있어, 하루의 지연이 생각보다 큰 의미를 갖습니다.
+
+### 5. 기다리는 동안 할 수 있는 기본 조치
+
+Advisory 상세가 없는 지금은 어떤 완화책이 유효한지 알 수 없습니다. 다만 어느 경우에도 유익한 기본 사항은 있습니다. WAF/CDN 로그를 켜 두기, Server Rendering Route에 대한 비정상 Request를 확인할 수 있게 하기, 몇 분 안에 Rollback할 수 있는지 점검하기 등입니다. 완화책이 공개되었을 때 이런 준비가 되어 있으면 적용 속도가 빨라집니다.
+
+## lockfile과 Preview 환경의 함정
+
+자주 발생하는 실수는 두 가지입니다. Upgrade Branch가 Merge되지 않아 Preview 배포가 계속 예전 lockfile로 Build되는 경우, 그리고 monorepo에서 일부 App만 올리고 나머지를 놓치는 경우입니다. 최소 Version 미만이면 CI를 실패시키는 검사를 넣어 두면 확실합니다.
+
+```bash
+node -e "
+const v = require('next/package.json').version.split('.').map(Number);
+if (v[0] < 16 || (v[0] === 16 && v[1] < 5)) {
+  console.error('next', v.join('.'), 'is below 16.5'); process.exit(1);
+}"
+```
+
+단순한 검사이지만 "다 올렸을 것"이라는 추측을 CI가 보장하는 상태로 바꿔 줍니다.
+
+## 정리
+
+- 12월 15일 릴리스는 16.5.x가 대상이므로, 16.4에는 Patch가 없다는 전제로 계획합니다.
+- 지금 정확한 Version 고정으로 16.5에 올리고, Cache·Middleware·인증 Route에 대한 작은 회귀 Test를 준비합니다.
+- 당일 절차와 담당자를 Advisory 공개 전에 정해 둡니다.
+- 최소 Version을 CI에서 강제하여 누락된 App이나 Preview가 없도록 합니다.
+
+Advisory가 공개되어 영향 범위가 확인되면 다시 정리하겠습니다. 그때까지는 Upgrade 자체가 가장 효과적인 준비입니다.

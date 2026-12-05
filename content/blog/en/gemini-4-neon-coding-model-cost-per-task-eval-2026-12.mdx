@@ -1,0 +1,93 @@
+---
+title: "Gemini 4 Neon for Coding Work: Measure Cost per Task, Not Price per Token"
+description: "Google's mid-tier Gemini 4 Neon targets software engineering at lower cost per task. How to evaluate it against your current model with a small harness you control."
+date: "2026-12-06"
+status: "published"
+tags: ["Gemini", "LLM", "AI Coding", "Evaluation", "Cost Optimization"]
+thumbnail: ""
+author: "webhani"
+slug: "gemini-4-neon-coding-model-cost-per-task-eval-2026-12"
+---
+
+Google released Gemini 4 Neon on November 18, 2026, positioned between Gemini 4 Carbon and the faster Hydrogen tier. As reported by Google and secondary coverage, it is priced at $3 per million input tokens and $15 per million output tokens, has a 1M-token context window, and is available through the Gemini API, Google AI Studio and Google Antigravity for paid subscribers. Google's headline claim is a lower cost per complex coding task than Carbon at high thinking levels, plus a first-place score on the Artificial Analysis Coding Agent Index and 65.2% on Terminal-Bench 4.1.
+
+Those numbers are vendor-reported or secondhand, and we did not reproduce them. That is the useful starting point: a benchmark tells you a model is worth testing, not whether it suits your codebase. This post covers how we would run that test.
+
+## Why price per token misleads
+
+Per-token price is one input to the number you care about, which is the cost to get one task to an accepted state. Three other factors move it more:
+
+- **Tokens consumed per task.** A model that thinks longer or retries tool calls can cost more even at a lower rate.
+- **First-pass success rate.** A failed attempt that a human or a second run must repair carries both token cost and engineer time.
+- **Review cost.** Code that passes tests but is hard to read still costs time at review.
+
+Google's own framing, cost per task, is the right metric. The only way to know it for your work is to measure it.
+
+## A small harness you control
+
+Pick 20 to 30 tasks from your own history: bug fixes with a failing test, small refactors, dependency upgrades, a few feature additions. Keep the repository snapshot and the acceptance check for each. Then run each candidate model on every task and record the same fields.
+
+```ts
+type RunResult = {
+  taskId: string;
+  model: string;
+  passed: boolean;       // acceptance check, e.g. test suite or lint + type check
+  inputTokens: number;
+  outputTokens: number;
+  wallSeconds: number;
+  toolCalls: number;
+};
+
+type Price = { inPerM: number; outPerM: number };
+
+function costUsd(r: RunResult, p: Price) {
+  return (r.inputTokens * p.inPerM + r.outputTokens * p.outPerM) / 1_000_000;
+}
+
+function summarize(results: RunResult[], price: Price) {
+  const passed = results.filter((r) => r.passed);
+  const totalCost = results.reduce((s, r) => s + costUsd(r, price), 0);
+  return {
+    passRate: passed.length / results.length,
+    // cost of all attempts divided by accepted outcomes
+    costPerAccepted: passed.length ? totalCost / passed.length : Infinity,
+    medianSeconds: median(results.map((r) => r.wallSeconds)),
+  };
+}
+
+function median(xs: number[]) {
+  const s = [...xs].sort((a, b) => a - b);
+  return s.length ? s[Math.floor(s.length / 2)] : 0;
+}
+```
+
+The key line is `costPerAccepted`: the total spend on all attempts, divided by the number of accepted results. A cheap model that fails often looks expensive here, which is the correct outcome.
+
+For Neon in particular, run it at more than one thinking setting. Reported savings are tied to specific thinking levels, so test the level you would actually deploy, not only the default.
+
+## What the harness will not tell you
+
+- **Maintainability.** Pass/fail does not capture whether the diff matches your conventions. Have a reviewer rate a sample of accepted diffs blind to the model.
+- **Security.** Google reports a stronger result on a secure-coding benchmark. That is useful context, but run your own static analysis (SAST, dependency checks) on outputs as you would for any model.
+- **Variance.** One run per task is noisy. Run each task two or three times if budget allows, and compare distributions, not single scores.
+- **Tool compatibility.** Agent behavior depends on the harness around the model. A model can rank well in one agent framework and worse in yours.
+
+## Routing, not replacing
+
+We would not frame this as picking one model. A mid-tier model with strong coding results fits routine work: test generation, small bug fixes, mechanical refactors. A heavier model can stay for ambiguous design work and large cross-cutting changes. If your tooling supports routing by task type, the harness above also tells you where the boundary sits, because you can compute `costPerAccepted` per task category.
+
+Keep the routing rule simple and visible: a category, a model, a fallback. Complicated routers that nobody can explain tend to be turned off after the first surprising bill.
+
+## Practical notes for teams
+
+- Set a spending cap per agent session before trying a new model. Longer thinking can inflate usage quickly.
+- Log tokens and model name with every agent run, so next month's comparison costs nothing to set up.
+- Re-run the harness when a new tier or version ships. Model rankings in this space change within weeks, and a decision made on November data may not hold in January.
+- Treat third-party usage-share statistics, such as which model a given workbench's users pick, as a signal of interest only. They describe someone else's workload.
+
+## Takeaways
+
+- Gemini 4 Neon is worth a trial for coding agents, mainly because the vendor claim is about cost per task, which is the right metric.
+- The claims are vendor-reported. Verify them on 20 to 30 of your own tasks.
+- Compare `costPerAccepted`, pass rate and review quality, at the thinking level you plan to use.
+- Prefer a simple per-category routing rule over a single-model decision, and re-test regularly.

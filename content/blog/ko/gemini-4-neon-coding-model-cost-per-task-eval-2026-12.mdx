@@ -1,0 +1,93 @@
+---
+title: "Gemini 4 Neon을 코딩에 적용하기 전에: Token 단가가 아니라 Task당 Cost를 측정합니다"
+description: "Google의 Mid-tier 모델 Gemini 4 Neon은 소프트웨어 개발 작업의 Task당 Cost 절감을 내세웁니다. 직접 운영할 수 있는 작은 평가 Harness로 검증하는 방법을 정리합니다."
+date: "2026-12-06"
+status: "published"
+tags: ["Gemini", "LLM", "AI Coding", "Evaluation", "Cost Optimization"]
+thumbnail: ""
+author: "webhani"
+slug: "gemini-4-neon-coding-model-cost-per-task-eval-2026-12"
+---
+
+Google은 2026년 11월 18일 Gemini 4 Neon을 공개했습니다. Gemini 4 Carbon과 빠른 Hydrogen 사이에 위치하는 모델입니다. Google과 2차 자료에 따르면 가격은 입력 100만 Token당 3달러, 출력 100만 Token당 15달러이고 Context Window는 100만 Token이며, Gemini API, Google AI Studio, 유료 구독자용 Google Antigravity에서 사용할 수 있습니다. Google의 주장은 높은 Thinking Level의 Carbon보다 복잡한 Coding Task당 Cost가 낮다는 점, Artificial Analysis Coding Agent Index 1위, Terminal-Bench 4.1 65.2%입니다.
+
+이 수치는 벤더 발표 또는 전해 들은 값이며 저희가 재현한 것이 아닙니다. Benchmark는 "시험해 볼 가치가 있는가"를 알려 줄 뿐, "우리 Codebase에 맞는가"는 알려 주지 않습니다. 이 글에서는 그 검증 방법을 다룹니다.
+
+## Token 단가만으로 판단하면 안 되는 이유
+
+정말 알아야 할 것은 하나의 Task를 승인 가능한 상태까지 끌어올리는 데 드는 Cost입니다. 단가 외에 다음 세 가지가 더 크게 작용합니다.
+
+- **Task당 소비 Token**: 오래 생각하거나 Tool Call을 반복하는 모델은 단가가 낮아도 더 비쌀 수 있습니다.
+- **첫 시도 성공률**: 실패해서 사람이나 재실행으로 고치면 Token 비용에 엔지니어 시간이 더해집니다.
+- **Review Cost**: Test를 통과해도 읽기 어려운 Code는 Review 시간을 소모합니다.
+
+Google이 내세운 "Task당 Cost"라는 지표는 올바릅니다. 다만 우리 업무에서의 값은 직접 측정해야 알 수 있습니다.
+
+## 직접 운영하는 작은 Harness
+
+과거 작업에서 20~30건을 고릅니다. 실패하는 Test가 있는 Bug 수정, 작은 Refactoring, 의존성 Upgrade, 기능 추가 몇 건 정도가 좋습니다. 각 Task의 Repository Snapshot과 승인 기준을 보관하고, 후보 모델마다 같은 항목을 기록합니다.
+
+```ts
+type RunResult = {
+  taskId: string;
+  model: string;
+  passed: boolean;       // 승인 판정 (Test, lint, 타입 검사 등)
+  inputTokens: number;
+  outputTokens: number;
+  wallSeconds: number;
+  toolCalls: number;
+};
+
+type Price = { inPerM: number; outPerM: number };
+
+function costUsd(r: RunResult, p: Price) {
+  return (r.inputTokens * p.inPerM + r.outputTokens * p.outPerM) / 1_000_000;
+}
+
+function summarize(results: RunResult[], price: Price) {
+  const passed = results.filter((r) => r.passed);
+  const totalCost = results.reduce((s, r) => s + costUsd(r, price), 0);
+  return {
+    passRate: passed.length / results.length,
+    // 모든 시도의 비용 ÷ 승인된 결과의 수
+    costPerAccepted: passed.length ? totalCost / passed.length : Infinity,
+    medianSeconds: median(results.map((r) => r.wallSeconds)),
+  };
+}
+
+function median(xs: number[]) {
+  const s = [...xs].sort((a, b) => a - b);
+  return s.length ? s[Math.floor(s.length / 2)] : 0;
+}
+```
+
+핵심은 `costPerAccepted`입니다. 모든 시도의 비용을 승인된 결과의 수로 나눈 값입니다. 저렴하지만 자주 실패하는 모델은 여기서 비싸게 보이며, 이것이 올바른 평가입니다.
+
+Neon의 경우 Thinking 설정을 여러 단계로 나누어 실행해 보시기 바랍니다. 보고된 Cost 절감은 특정 Thinking Level과 연결되어 있으므로, 기본값만이 아니라 실제로 운영할 수준에서 측정해야 합니다.
+
+## Harness로 알 수 없는 것
+
+- **유지보수성**: 합격/불합격으로는 Diff가 팀 Convention에 맞는지 알 수 없습니다. 모델 이름을 가린 채 승인된 Diff 일부를 Reviewer가 평가하게 합니다.
+- **Security**: Google은 Secure Coding Benchmark에서 더 나은 결과를 보고했습니다. 참고는 되지만, 어떤 모델이든 출력에는 SAST와 의존성 검사를 적용해야 합니다.
+- **편차**: Task당 1회 실행은 Noise가 큽니다. 예산이 허락하면 2~3회 반복하고, 단일 점수가 아니라 분포로 비교합니다.
+- **Tool 호환성**: Agent의 동작은 모델을 감싸는 Harness에도 좌우됩니다. 한 Framework에서 높은 평가를 받아도 우리 환경에서는 다를 수 있습니다.
+
+## 교체가 아니라 역할 분담
+
+하나의 모델을 고르는 문제로 접근하지 않는 편이 좋다고 생각합니다. Coding 성능이 좋은 Mid-tier 모델은 Test 생성, 작은 Bug 수정, 기계적 Refactoring 같은 일상 작업에 적합합니다. 모호한 설계 판단이나 넓은 범위에 걸친 변경은 상위 모델에 남길 수 있습니다. Task 유형별 Routing이 가능한 환경이라면 위 Harness로 Category별 `costPerAccepted`를 계산할 수 있으므로, 경계선도 수치로 정할 수 있습니다.
+
+규칙은 단순하고 눈에 보이게 유지합니다. Category, 모델, Fallback 세 가지면 충분합니다. 아무도 설명하지 못하는 복잡한 Router는 예상치 못한 청구서를 받은 뒤 제거되기 쉽습니다.
+
+## 팀 운영 메모
+
+- 새 모델을 시험하기 전에 Agent Session별 사용 한도를 설정합니다. 긴 Thinking은 사용량을 빠르게 키울 수 있습니다.
+- 모든 실행에 Token 수와 모델 이름을 기록합니다. 다음 달 비교를 추가 비용 없이 할 수 있습니다.
+- 새 Tier나 Version이 나오면 Harness를 다시 실행합니다. 이 분야의 순위는 몇 주 만에 바뀌므로, 11월 Data로 내린 결정이 1월에도 유효하다는 보장은 없습니다.
+- 특정 Workbench 사용자가 어떤 모델을 택했는지 같은 제3자의 사용 점유율은 관심도의 참고 자료로만 봅니다. 다른 조직의 Workload이기 때문입니다.
+
+## 정리
+
+- Gemini 4 Neon은 Coding Agent용으로 시험해 볼 가치가 있습니다. 주장이 "Task당 Cost"라는 적절한 지표에 근거하기 때문입니다.
+- 수치는 벤더 보고입니다. 우리 Task 20~30건으로 확인하시기 바랍니다.
+- 실제로 사용할 Thinking Level에서 `costPerAccepted`, 성공률, Review 품질을 비교합니다.
+- 단일 모델 결정보다 단순한 Category별 Routing을 택하고, 정기적으로 다시 평가합니다.
