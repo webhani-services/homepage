@@ -1,0 +1,73 @@
+---
+title: "AWS Context Is GA: A Shared Business Graph for Agents, and What to Check Before Relying on It"
+description: "AWS Context reached general availability on December 1, 2026. It maps business terms, calculations and policies into a graph that agents query over MCP. A practical look at where it fits, what is still missing, and how to evaluate it."
+date: "2026-12-07"
+status: "published"
+tags: ["AWS", "AI Agents", "MCP", "LLM", "Data Governance"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-context-ga-context-graph-mcp-agents-2026-12-07"
+---
+
+Most agent failures we see in client projects are not model failures. The model writes a correct SQL query for the wrong definition of "active customer." Two agents report different revenue figures because each read a different spreadsheet. The agent is competent; it simply does not know how the business defines its own terms.
+
+AWS Context, which became generally available on December 1, 2026 at re:Invent, targets exactly this gap. This post covers what the service does, based on AWS's announcement and press coverage, and how we would evaluate it before building on it.
+
+## What it is
+
+AWS Context is a managed service that builds a shared context graph of an organization's business terms, calculations, and rules. Agents search that graph through MCP tools. According to the announcement, it works with agents built on Amazon Bedrock AgentCore, AWS Quick, Strands, Claude Code, and Kiro.
+
+It connects to a broad set of sources: AWS Glue, S3, Redshift, Aurora, RDS, and DynamoDB, plus SharePoint, Google Drive, Confluence, and Salesforce. Governance is part of the design. Curation policies with human review decide which changes enter the shared graph, evaluation tests check context quality, and audit trails show which sources and documents backed an answer.
+
+On pricing and availability, AWS says creating and storing context graphs is free for supported AWS database and analytics services. The service is GA in US East (N. Virginia), US West (Oregon), and Europe (Ireland). Snowflake and Databricks catalog support is in preview, and context for code is planned for early next year. We could not find pricing details beyond the free graph creation, so confirm costs for query and curation before you commit.
+
+## Why a graph, not just retrieval
+
+A common first attempt at this problem is to put documentation into a vector store and let the agent retrieve passages. That works for questions with prose answers. It works poorly for definitions that must be applied consistently: "net revenue excludes refunds and is computed monthly in JST" is a rule, not a passage. A graph represents the term, its calculation, the tables it depends on, and the policy that governs it as linked objects, which an agent can follow deterministically.
+
+This is the same reason semantic layers exist in BI tools. AWS Context is, in effect, an attempt to make that layer available to agents and keep it governed.
+
+## Consuming it from an agent
+
+Because access is through MCP, the integration surface is small. With Claude Code, for example, you register the server like any other MCP server. The exact endpoint and authentication come from the AWS documentation, so the snippet below is a shape, not a copy-paste recipe:
+
+```json
+{
+  "mcpServers": {
+    "aws-context": {
+      "type": "http",
+      "url": "<endpoint from your AWS Context setup>"
+    }
+  }
+}
+```
+
+Then make the agent's instructions explicit about when to consult it:
+
+```markdown
+When a question uses a business term (revenue, active user, churn),
+look up the term in the context graph before writing any query.
+Cite the definition you used in your answer.
+```
+
+That last line matters. Requiring the agent to cite the definition makes disagreements visible and gives reviewers something to check.
+
+## How we would evaluate it
+
+Treat this as a data-quality project, not a model project.
+
+1. **Pick ten contested terms.** Choose definitions your teams have actually argued about. These are the cases where the graph earns its keep.
+2. **Build a small question set.** Write 20 to 30 questions whose correct answers depend on those definitions, with known answers.
+3. **Compare with and without the graph.** Run the same agent both ways and score the results. If accuracy does not move, the graph is not adding value for your data.
+4. **Test the curation workflow.** Propose a changed definition and see who reviews it, how long it takes, and whether the audit trail shows the change. Governance that nobody uses decays quickly.
+5. **Check the regions and sources.** Three regions is a real constraint for data residency, and any source still in preview should not carry production decisions yet.
+
+## Open questions
+
+We have not run AWS Context against client data, so the following are questions, not findings. How does the graph behave when two source systems define the same term differently? How are stale definitions detected? What does querying cost at agent-scale volumes? The announcement's customer example describes teams working from one governed definition of sales order data, which is the right goal, but a single example says little about effort.
+
+## Takeaway
+
+The pattern is sound: give agents a governed, queryable definition of the business instead of hoping they infer it. Whether AWS Context is the best implementation depends on how much of your data already lives in the supported sources. If most of it does, a small pilot on contested terms is cheap and informative. If your definitions live in spreadsheets and people's heads, the first job is writing them down, and that is worth doing with or without the service.
+
+*Sources: AWS's announcement of AWS Context general availability and press coverage of re:Invent 2026. Product details may change; verify against AWS documentation.*
