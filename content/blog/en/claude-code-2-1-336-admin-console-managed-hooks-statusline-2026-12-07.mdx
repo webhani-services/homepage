@@ -1,0 +1,65 @@
+---
+title: "Claude Code 2.1.336: Admin-Console Hooks and Status Line, and Why Org-Level Guardrails Matter"
+description: "Claude Code 2.1.336 reportedly lets organizations push hooks and a status line from the Enterprise Admin Console, and stops passing an org-set base URL to managed hooks and credential helpers. What this means for teams standardizing agent guardrails."
+date: "2026-12-07"
+status: "published"
+tags: ["Claude Code", "AI Coding Assistant", "Security", "DevOps", "Enterprise"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-2-1-336-admin-console-managed-hooks-statusline-2026-12-07"
+---
+
+Claude Code 2.1.336 shipped in the first days of December. The release notes are long, mostly fixes, and the details below come from third-party release trackers rather than the official changelog, which we could not retrieve. Dates also differ slightly between trackers (December 3 is the most common). Check the official changelog before changing anything in production.
+
+The item we think matters most to teams is about where hooks and the status line can come from.
+
+## What changed
+
+According to the trackers, two things in 2.1.336 concern organizations managed through Anthropic's Enterprise Admin Console:
+
+1. **Hooks and a status line are now part of the settings Claude Code applies from the console**, including hooks already saved there. Previously, distributing hooks across a team meant committing them to each repository's `.claude/settings.json` or pushing a managed settings file to every machine.
+2. **Managed hooks, managed MCP servers, and credential helpers no longer receive an `ANTHROPIC_BASE_URL` that the organization sets.** That keeps a base-URL override meant for the model connection from leaking into the helper processes that run alongside it.
+
+The release is also reported to include a Bedrock-related sign-in change (sources describe it differently, and one calls it a proxy sign-in), faster subagent starts, a faster Glob tool, and Auto mode reviewing more Bash and PowerShell commands. We are not going to characterize the Bedrock change beyond that; read the official notes if you sign in through Bedrock.
+
+## Why central hooks are useful
+
+Hooks are the part of Claude Code where policy becomes code: a `PreToolUse` hook can block a command, a `PostToolUse` hook can run a formatter, and a `SessionStart` hook can inject context. The weakness has been distribution. A hook living in one repository protects only that repository, and a hook someone copied into their home directory protects only them.
+
+Pushing hooks from an admin console addresses three problems we see at client sites:
+
+- **Drift.** Ten repositories end up with ten slightly different versions of the "do not touch `.env`" hook.
+- **Bypass by omission.** A new repository has no hooks until someone remembers to add them.
+- **Ownership.** Security wants to own the guardrails; product teams own the repositories. Central settings let those two responsibilities stay separate.
+
+## An example worth centralizing
+
+A typical organization-wide guardrail is a hook that refuses commands touching credential files. The script is ordinary shell. The hook receives the tool call as JSON on standard input, and exiting with code 2 blocks the call and returns the message on standard error to the model:
+
+```bash
+#!/usr/bin/env bash
+# Block Bash commands that read common secret files.
+input="$(cat)"
+cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty')"
+
+if printf '%s' "$cmd" | grep -Eq '(\.env|id_rsa|credentials\.json|\.aws/credentials)'; then
+  echo "Blocked: command references a credential file." >&2
+  exit 2
+fi
+exit 0
+```
+
+This is a coarse filter, not a security boundary. A determined or confused agent can reach secrets in other ways, so pair it with file permissions, a sandbox, and secret scanning. The value of the hook is that it catches the common accidental case consistently, everywhere, without relying on each team to install it.
+
+## What to check before relying on it
+
+- **Precedence.** Find out how console-delivered hooks combine with project and user hooks. If a project hook can override or disable a managed one, the guardrail is advisory. The settings documentation is the place to confirm this.
+- **Failure mode.** Decide what should happen if the hook script is missing or errors. A hook that fails open gives false confidence.
+- **Script delivery.** A hook is a command that must exist on each machine. Check how the scripts themselves reach developer laptops, since moving the configuration to a console does not by itself distribute the files it points to.
+- **Auditability.** Log blocked calls somewhere your security team can read. A guardrail nobody sees triggering is hard to tune.
+
+## Our take
+
+Standardizing agent behavior is moving from per-repository convention to organization-level configuration, which is the direction we would expect as coding agents spread across teams. If you manage Claude Code for more than a handful of developers, this release is worth reading in full, and the first hook to centralize is usually the credential-file one above. Start with a single hook in report-only mode, review what it would have blocked for a week, then switch it to enforcing.
+
+*Sources: third-party release trackers for Claude Code 2.1.336 (details unverified against the official changelog). Behavior may differ in your version and plan.*
