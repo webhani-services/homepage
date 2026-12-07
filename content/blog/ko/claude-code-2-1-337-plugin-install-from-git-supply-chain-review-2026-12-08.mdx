@@ -1,0 +1,93 @@
+---
+title: "Claude Code 2.1.337, 임의의 Git URL에서 Plugin 설치 가능: 의존성 패키지처럼 다루세요"
+description: "Claude Code 2.1.337에서 터미널 /plugin install이 git URL, https URL, owner/repo를 받는다고 보고되었습니다. Plugin에는 hook과 MCP server가 포함될 수 있으므로, 팀 도입 전에 적용할 가벼운 검토 절차를 정리합니다."
+date: "2026-12-08"
+status: "published"
+tags: ["Claude Code", "AI Coding Assistant", "Security", "Supply Chain", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-2-1-337-plugin-install-from-git-supply-chain-review-2026-12-08"
+---
+
+Claude Code 2.1.337은 12월 4일 전후에 공개된 것으로 보입니다. 아래 내용은 서드파티 릴리스 트래커를 근거로 하며, 트래커마다 날짜가 하루 정도 다릅니다. 공식 changelog에서는 확인하지 못했으므로, 적용 전에 반드시 공식 정보를 확인하시기 바랍니다.
+
+팀에게 중요한 변경은 터미널에서 쓸 수 있는 `/plugin install`이 git 주소, https URL, `owner/repo` 형식을 받고 설치 직후 바로 사용할 수 있게 되었다는 점입니다. 같은 릴리스에 mod 그림 카드와 mod Markdown 안의 클릭 가능한 파일 경로도 추가되었다고 하지만, 이쪽은 외형 개선에 가깝습니다.
+
+예전에는 Plugin 설치에 몇 단계가 더 필요했습니다. 한 줄로 끝나는 지금은 운영 정책이 필요한 시점입니다.
+
+## Plugin의 실체
+
+Claude Code Plugin은 여러 요소를 묶은 Bundle입니다. 작성자가 무엇을 넣었는지에 따라 다음이 포함될 수 있습니다.
+
+- **Skill / Slash Command**: Agent의 동작을 유도하는 Prompt
+- **Hook**: `PreToolUse`, `SessionStart` 같은 Event에서 실행되는 shell command
+- **MCP server**: Agent가 호출하는 Process. Network와 인증 정보에 접근하는 경우가 많음
+- **Subagent 정의**: 자체 Tool 권한을 가진 Prompt
+
+"그냥 텍스트"인 것은 첫 번째 항목뿐입니다. Hook과 MCP server는 개발자 본인의 권한으로 개발 머신에서 코드를 실행합니다. git URL로 Plugin을 설치하는 일은 문서를 북마크하는 것보다 `postinstall` script가 있는 npm 패키지를 추가하는 것에 가깝습니다.
+
+## 한 줄 설치가 바꾸는 위험
+
+지난 1년간 발생한 Supply Chain 사고(npm과 CI 침해 등, 저희 블로그에서도 다루었습니다)에는 공통점이 있습니다. 공격자는 무언가를 뚫을 필요 없이 "설치되기만" 하면 됩니다. 설치 과정의 번거로움은 방어의 일부였습니다. 임의의 Repository를 명령 하나로 설치할 수 있게 되면 다음과 같은 일이 생깁니다.
+
+1. **블로그나 채팅에 붙어 있던 명령을 내용도 읽지 않고 실행하는 사람**이 나옵니다.
+2. **Branch 이름은 Version이 아닙니다.** `owner/repo`는 보통 default branch를 따라가므로, 월요일에 검토한 내용과 금요일에 동료가 설치하는 내용이 다를 수 있습니다.
+3. **업데이트로 동작이 조용히 바뀔 수 있습니다.** Source를 따라가도록 설정한 경우입니다.
+
+이것은 Claude Code만의 문제가 아니라 일반적인 의존성 문제입니다. 다만 Shell, Editor, Cloud 인증 정보 바로 옆에서 동작하는 도구에 적용된다는 점이 다릅니다.
+
+## 10분이면 되는 검토 절차
+
+Plugin은 다른 서드파티 패키지와 마찬가지로 다루되, 전체 감사보다 가벼운 절차를 권장합니다.
+
+**1. manifest와 hook부터 읽습니다.** 설치 전에 Repository를 clone하고 실행 가능한 항목을 파악합니다.
+
+```bash
+git clone --depth 1 https://github.com/example-org/example-plugin /tmp/plugin-review
+cd /tmp/plugin-review
+
+# 실행 가능한 표면은 어디인가
+find . -type f \( -name "*.sh" -o -name "*.py" -o -name "*.js" -o -name "*.ts" \) \
+  -not -path "./node_modules/*" | head -50
+
+# 고위험 항목은 hook과 MCP server
+grep -rIn --include="*.json" -E '"(hooks|mcpServers|command)"' . | head -50
+```
+
+`hooks`와 `mcpServers`에 해당하는 항목은 한 줄씩 읽습니다. Skill과 Command는 데이터를 외부로 보내라는 지시, 검사를 끄라는 지시, 원격 script를 받아 실행하라는 지시가 없는지 훑어봅니다.
+
+**2. Branch가 아니라 Commit에 고정합니다.** 검토한 Commit SHA를 사내 Plugin 목록에 기록하고 그 Revision을 설치합니다. 사용 중인 Version의 install 명령이 Branch나 Tag만 지원한다면, Repository를 자사 organization으로 fork한 뒤 fork에서 설치하십시오. fork는 업데이트를 merge할 때만 내용이 바뀌는 안정된 Source가 됩니다.
+
+**3. Allowlist를 유지합니다.** 승인된 Plugin, 검토한 SHA, 검토자, 사용 이유를 짧은 문서나 Repository에 정리합니다. 관리 Settings 문서에서 조직 차원으로 허용할 marketplace나 Source를 제한할 수 있는지 확인하고, 가능하다면 관례에만 의존하지 말고 Configuration으로 제한하십시오.
+
+**4. 검토하지 않은 Plugin은 sandbox에서 평가합니다.** 일회용 Container나, `~/.aws`, `~/.ssh`, 운영 kubeconfig에 접근할 수 없는 별도 OS 사용자를 사용합니다.
+
+```bash
+docker run --rm -it \
+  -v "$PWD":/work -w /work \
+  --env ANTHROPIC_API_KEY \
+  node:24 bash
+# Plugin 설치와 테스트는 여기에서 하고, 개발 머신에서는 하지 않는다
+```
+
+**5. 업데이트 시 다시 검토합니다.** pin을 올리기 전에 새 Commit과 검토한 Commit의 diff를 확인합니다. 작은 Plugin이라면 1분이면 충분합니다.
+
+## 조직 단위 Guardrail과의 관계
+
+이미 Hook을 중앙에서 배포하고 있다면(Claude Code 2.1.336과 admin console hook 관련 글 참조), Plugin 정책도 같은 곳에서 관리하는 것이 자연스럽습니다. 관리 계층의 `PreToolUse` hook이 있어도 악의적인 Plugin이 `SessionStart`에서 실행하는 hook까지 막지는 못합니다. 두 통제는 중복이 아니라 보완 관계입니다. 관리 계층은 "반드시 실행되어야 하는 것"을, allowlist는 "추가해도 되는 것"을 정의합니다.
+
+## 권하지 않는 방식
+
+- **Plugin을 전면 금지하는 것.** 공유가 불가능한 팀에서는 개인 홈 Directory에 검토되지 않은 사본이 늘어나 오히려 나빠집니다.
+- **인기를 신뢰의 근거로 삼는 것.** Star와 fork 수는 검토를 대신하지 않습니다. 최근 Supply Chain 사고 중에는 유명 Repository에서 maintainer 계정이 탈취된 사례가 있습니다.
+- **"Skill뿐이니까" 하고 검토를 생략하는 것.** Skill은 Agent에게 명령 실행을 지시할 수 있습니다. 실행 파일뿐 아니라 지시문도 검토하십시오.
+
+## 정리
+
+- 임의의 git URL에서 명령 하나로 설치할 수 있으면, 개발 머신에서 실행되는 코드를 추가하는 문턱이 낮아집니다.
+- 실행되는 부분은 Hook과 MCP server입니다. 이 부분부터 읽습니다.
+- 검토한 Commit이나 사내 fork에 고정하고, 짧은 allowlist를 유지합니다.
+- 새 Plugin은 인증 정보가 없는 sandbox에서 평가합니다.
+- `/plugin install`의 정확한 동작은 정책을 만들기 전에 사용 중인 Version의 공식 changelog로 확인하십시오.
+
+편의성은 실제로 가치가 있으며 활용할 만합니다. 다만 다른 의존성에 이미 적용하고 있는 것과 같은 프로세스 안에서 사용해야 합니다.

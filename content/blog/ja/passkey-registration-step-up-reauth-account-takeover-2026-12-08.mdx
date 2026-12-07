@@ -1,0 +1,113 @@
+---
+title: "Step-up なしの Passkey 登録はアカウント乗っ取りの経路になる:2026 年の 2 件の開示から学ぶ"
+description: "2026 年に公開された supabase/auth と Pocket ID の 2 件の開示は、再認証が不十分なまま Passkey の追加や認可が行われる問題でした。Step-up 認証、鮮度チェック、Credential 追加通知の実践的なチェックリストをまとめます。"
+date: "2026-12-08"
+status: "published"
+tags: ["Security", "Passkeys", "WebAuthn", "Authentication", "JWT"]
+thumbnail: ""
+author: "webhani"
+slug: "passkey-registration-step-up-reauth-account-takeover-2026-12-08"
+---
+
+Passkey はログイン時のフィッシングに強い仕組みです。しかし、その周辺のアカウント管理フローまで安全になるわけではありません。2026 年中ごろの 2 件の開示は、同じ弱点を別の角度から示しています。ユーザーが Credential を追加する、あるいは重要な操作を認可する段階で、「正当なユーザーがその場にいる」ことの証明が求められていませんでした。
+
+以下は公開されたアドバイザリとその要約に基づく説明です。正確な条件や影響バージョンは原文で確認してください。
+
+## 2 つの事例
+
+**supabase/auth の Passkey 登録。** Anthropic の red-team findings サイトに掲載された Coordinated Disclosure(参照番号 ANT-2026-0JJXMV3G、2026 年 8 月公開)は、Step-up 認証を行わずに Passkey を登録できる問題を扱っています。解説では、新しい Passkey を追加する前に再認証を求めること、Credential が追加されるたびにユーザーへ通知することが推奨されています。
+
+**Pocket ID の JWT 鮮度チェック。** 2026 年 7 月下旬の GitHub advisory(GHSA-hp74-gm6m-2qm5)は、JWT の鮮度チェックがどのログイン方法でも通ってしまう問題です。重要な操作には直近の Passkey 認証を求める意図だったため、どんな方法でも直近のログインなら通るという実装では Step-up が無効になっていました。
+
+両者に共通する教訓は、「認証済みのセッション」と「直近で本人性を証明した状態」は別物だということです。
+
+## なぜ乗っ取りの経路になるのか
+
+Session cookie や Access token を盗んだ攻撃者に何ができるかを考えます。Step-up がなければ次のことが可能です。
+
+1. 被害者のアカウントに自分の Passkey を登録する。
+2. 被害者がログアウトしたり Password を変更したり、元のセッションが失効したりしても、アクセスを維持する。
+3. 場合によっては、被害者の Credential を削除する。
+
+セッションの窃取は期間が限られた問題です。窃取したセッションに永続的な Credential が加わると、持続的な乗っ取りになります。新しい Authenticator の登録は、限定的な被害が持続的な被害に変わる瞬間であり、システム内で最も強いチェックを置くべき場所です。
+
+## Step-up が意味すること
+
+Step-up 認証とは、特定の重要な操作に対して、ユーザーが改めて、直近に、許容される方法で本人性を証明することです。重要な性質は 3 つあります。
+
+**鮮度。** 証明は直近のものでなければなりません。時間枠(5〜10 分がよく使われます)を決め、Server 側で強制します。
+
+**方法の強度。** 保護対象の Credential と同等以上の強さの方法による証明が必要です。Passkey 登録の条件が「10 分以内の何らかのログイン」だと、メールリンクから作ったセッションでも満たしてしまいます。どの方法を認めるか決めてください。
+
+**操作への紐付け。** 証明はそのセッションに紐付き、できれば 1 回の操作で消費されるのが望ましく、何にでも再利用できる状態は避けます。
+
+## Server 側のチェック例
+
+JWT ベースの構成では、認証時刻と認証方法を自分で制御する Claim に入れ、両方を検証します。自社の認証サーバーが発行する Claim だけを使った TypeScript のスケッチです。
+
+```ts
+type Claims = {
+  sub: string;
+  auth_time: number; // 最後に対話的な認証を行った時刻(epoch 秒)
+  amr: string[];     // 使用した認証方法。例: ["pwd"], ["webauthn"]
+};
+
+const STEP_UP_WINDOW_SECONDS = 300;
+const ACCEPTED_FOR_CREDENTIAL_CHANGE = new Set(["webauthn", "otp"]);
+
+export function assertStepUp(claims: Claims, now = Math.floor(Date.now() / 1000)) {
+  const fresh = now - claims.auth_time <= STEP_UP_WINDOW_SECONDS;
+  const strongEnough = claims.amr.some((m) => ACCEPTED_FOR_CREDENTIAL_CHANGE.has(m));
+
+  if (!fresh || !strongEnough) {
+    // Client が再認証フローを開始できる形で応答する
+    throw new StepUpRequired({ maxAge: STEP_UP_WINDOW_SECONDS });
+  }
+}
+```
+
+注意点が 2 つあります。1 つ目は、`auth_time` を更新してよいのは対話的な認証が行われたときだけで、Refresh token による Access token の再発行では更新しないことです。更新してしまうと、盗まれたセッションをリフレッシュしただけで「新鮮」に見えます。2 つ目は、`amr` は認証サーバーが発行して Token の署名に含めるもので、Client から渡された値を使ってはいけないことです。
+
+OpenID Connect には、この目的のための `auth_time`、`amr`、`max_age` が定義されています。独自の名前を作らず、これらを使うと良いでしょう。
+
+## Step-up を要求すべき操作
+
+最低限、次の操作が該当します。
+
+- Passkey などの Authenticator の追加・削除・名称変更
+- アカウントのメールアドレスや電話番号の変更
+- 多要素認証の無効化
+- API key や Recovery code の生成・失効
+- Password が残っている場合の Password 変更
+
+アカウント復旧を提供している場合も同じ考え方を適用します。復旧経路は、置き換える対象の Credential より弱くあってはいけません。
+
+## 通知と可視性
+
+Step-up は、不正な Credential が追加される確率を下げます。通知は、それでも追加されてしまったときの被害を抑えます。
+
+- **Credential の変更ごとにメールで通知する。** Device とおおよその場所、確認用のリンクを含めます。
+- **設定画面に Credential の作成日時と最終使用日時を表示する。** 見覚えのない項目が目立ちます。
+- **Credential に関するイベントを監査ログに記録する。** 新しい Passkey の追加直後に古いものが削除されるなどのパターンを検知対象にします。
+- **新しく追加した Credential を復旧に使えるようになるまで、短い遅延や追加確認を設けることを検討する。**
+
+## レビュー用チェックリスト
+
+自前実装でも、Library やホスト型サービスでも、次の点を確認してください。
+
+1. Credential 管理のすべての Endpoint が、Server 側の Step-up チェックを呼んでいるか。
+2. そのチェックは鮮度と方法の両方を強制しているか。
+3. Token refresh で元の `auth_time` が保持され、リセットされていないか。
+4. 弱い方法(メールリンク、ソーシャルログイン)で作ったセッションが Passkey を追加できないか。
+5. Credential の追加・削除のたびに通知が送られるか。
+6. 古いセッションと弱い方法のセッションが拒否されることを確認するテストがあるか。
+
+最後の項目は、多くのチームが省略するところです。このバグがあるのは正常系ではないことが多いので、異常系のテストを書いてください。
+
+## まとめ
+
+- Passkey はログインを守りますが、登録 Endpoint が有効なセッションなら何でも信用すると、その保護が無効になります。
+- Credential や復旧に関する変更には、直近で十分に強い再認証を求めます。
+- `auth_time` と `amr` は、Server が発行し、署名され、Token refresh をまたいでも保たれるものにします。
+- Credential の変更はすべてユーザーに通知します。
+- Library やホスト型認証を使っている場合は、上記アドバイザリと release notes を照合し、利用中のバージョンに修正が含まれているか確認してください。

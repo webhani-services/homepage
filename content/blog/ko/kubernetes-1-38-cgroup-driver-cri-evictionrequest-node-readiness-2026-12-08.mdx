@@ -1,0 +1,88 @@
+---
+title: "Kubernetes 1.38, 12월 16일 릴리스 예정: kubelet의 cgroup driver가 Container Runtime에 의존합니다"
+description: "1.38 Preview에 따르면 kubelet의 기존 cgroup driver 설정이 기본적으로 꺼지고, kubelet 시작 시 Container Runtime이 CRI로 driver를 알려 줄 수 있어야 합니다. Alpha EvictionRequest API와 업그레이드 전 Node 점검 방법도 정리합니다."
+date: "2026-12-08"
+status: "published"
+tags: ["Kubernetes", "DevOps", "Cloud Infrastructure", "Upgrade Planning", "containerd"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-cgroup-driver-cri-evictionrequest-node-readiness-2026-12-08"
+---
+
+Kubernetes v1.38은 2026년 12월 16일 릴리스 예정입니다. Beta 시점에는 feature gate 제거를 다루었습니다. 이번 글은 공식 1.38 Sneak Peek 가운데 Node 운영에 영향을 줄 두 가지를 다룹니다. kubelet이 cgroup driver를 알아내는 방식의 변경, 그리고 Pod의 graceful eviction을 위한 alpha API입니다.
+
+Sneak Peek는 Preview일 뿐 확정 사항이 아닙니다. 실제 대응 전에 최종 release notes로 확인하시기 바랍니다.
+
+## cgroup driver 변경
+
+kubelet과 Container Runtime은 `systemd`나 `cgroupfs` 같은 cgroup driver에 합의해야 합니다. 서로 다르면 원인을 찾기 어려운 장애가 생기기 때문에, 지금까지는 kubelet 설정과 Runtime 설정에 각각 driver를 지정해 왔습니다.
+
+Kubernetes 1.34부터는 CRI를 통해 Runtime이 권장 driver를 알려 주고 kubelet이 그 값을 사용할 수 있습니다(KEP-4033). Preview에 따르면 1.38에서는 kubelet 자체의 `cgroupDriver` 설정에 의존하는 기존 방식이 기본적으로 꺼집니다. Preview가 설명하는 실질적인 영향은 kubelet이 시작될 때 Runtime이 이미 실행 중이고 해당 CRI 호출에 응답할 수 있어야 한다는 점입니다. iThome 보도에 따르면 여러 번 시도해도 driver 정보를 얻지 못하면 kubelet은 오류와 함께 중지됩니다.
+
+운영상 주의할 점은 다음과 같습니다.
+
+- **시작 순서.** Node Image에서 containerd나 CRI-O가 준비되기 전에 kubelet이 시작되는 구성이라면, 지금까지 잘 동작하던 Node가 Cluster에 참여하지 못할 수 있습니다.
+- **오래된 Runtime.** 해당 CRI 호출을 구현하지 않은 Runtime은 driver를 알려 주지 못합니다. containerd나 CRI-O의 Version을 release notes로 확인하십시오.
+- **직접 만든 Node Image.** kubelet 설정을 직접 포함하는 팀이 가장 영향을 받기 쉽습니다. Managed node group은 보통 Provider가 처리합니다.
+
+Preview에는 기존 동작을 임시로 유지하는 방법이 있고 이후 릴리스에서 제거할 계획이라고 적혀 있습니다. 업그레이드 기간을 버티기 위한 다리일 뿐, 최종 목적지로 보면 안 됩니다.
+
+## 업그레이드 전에 Node 점검하기
+
+현재 각 Node가 어떤 설정을 쓰는지는 확인할 수 있습니다. Node에서 다음을 실행합니다.
+
+```bash
+# kubelet에 설정된 driver (Runtime에 맡기는 경우 비어 있을 수 있음)
+grep -i cgroupDriver /var/lib/kubelet/config.yaml
+
+# containerd: runc에서 SystemdCgroup이 켜져 있는가
+containerd config dump | grep -n SystemdCgroup
+
+# kubelet보다 Runtime이 먼저 시작되는 순서인가
+systemctl show kubelet -p After -p Requires | tr ' ' '\n' | grep -E 'containerd|crio'
+```
+
+kubelet 설정과 Runtime 설정이 지금 서로 다르다면, 1.38과 무관하게 먼저 바로잡으십시오. kubelet unit에 Runtime에 대한 순서 의존성이 선언되어 있지 않다면 Test 환경에서 추가하고 cold boot로 확인합니다.
+
+```ini
+# /etc/systemd/system/kubelet.service.d/10-after-runtime.conf
+[Unit]
+After=containerd.service
+Wants=containerd.service
+```
+
+CRI-O라면 unit 이름을 바꾸어 적용합니다. 그런 다음 Canary Node를 재부팅해 수동 개입 없이 `Ready`가 되는지 확인합니다. 순서 문제는 warm restart에서는 가려지므로, 확인해야 할 것은 cold boot입니다.
+
+EKS, GKE, AKS 같은 Managed Kubernetes에서는 보통 Provider의 AMI나 Node Image가 처리하지만, Launch Template이나 user data를 직접 쓰고 있다면 한 번 살펴보십시오.
+
+## EvictionRequest(alpha)
+
+두 번째는 alpha로 계획된 EvictionRequest API(KEP-4563)입니다. 현재 Node drain은 Eviction API로 Pod를 내보내며, 애플리케이션이 쓸 수 있는 보호 수단은 PodDisruptionBudget과 termination grace period 정도입니다. 작업 완료, 리더 인계, 데이터 이동이 필요하다면 `preStop` hook과 signal 처리에 의존해야 합니다.
+
+이 제안은 기존 eviction 경로를 유지하면서, 퇴거가 실행되기 전에 애플리케이션이 개입할 수 있는 방법을 제공합니다. Alpha이므로 기본값은 꺼짐이고 형태도 바뀔 수 있습니다. 운영 동작을 여기에 의존시키기에는 이르지만, drain이 부담스러운 Workload를 운영한다면 알아 둘 만합니다.
+
+- 퇴거되면 몇 시간 분량의 작업을 잃는 Batch worker
+- 순서 있는 인계가 필요한 Stateful Service
+- 워밍업 비용이 큰 Workload (대형 Model 로딩, Cache 등)
+
+성숙해지기 전까지는 현재의 모범 사례를 유지하십시오. 적절한 크기의 PodDisruptionBudget, 현실적인 `terminationGracePeriodSeconds`, 실제로 drain을 수행하는 `preStop` hook입니다.
+
+## 함께 읽어 볼 항목
+
+Preview에는 Dynamic Resource Allocation의 partitionable devices(KEP-4815)가 stable에 가까워지고 있다는 내용과, `LimitedSwap` Node에서 pod-level resources를 쓸 때의 swap 동작 변경도 언급됩니다. GPU나 Accelerator Workload를 운영한다면 해당 부분을 읽어 보십시오. Sysdig의 1.38 보안 개요에는 gRPC probe의 TLS 인증 정보 등이 나열되어 있으니, 자사 위협 모델에 비추어 확인하시기 바랍니다.
+
+## 저희가 사용할 업그레이드 절차
+
+1. **모든 Node pool의 Runtime과 Version을 조사합니다.** Custom Image로 만든 pool도 포함합니다.
+2. **kubelet과 Runtime의 cgroup 설정이 일치하는지 확인하고,** Runtime 순서 의존성이 없으면 추가합니다.
+3. **릴리스 직후 비운영 Cluster의 1.38 Build에서 Canary Node를 cold boot합니다.**
+4. **운영에 손대기 전에 최종 release notes의 urgent upgrade notes를 읽습니다.** 위험 허용도가 낮다면 첫 patch release를 기다립니다.
+5. **Node pool을 점진적으로 교체하며,** 부팅 후 `NotReady`로 남는 Node가 없는지 지켜봅니다.
+
+## 정리
+
+- 1.38에서는 기존 cgroup driver 설정이 기본적으로 꺼진다고 보도되었고, kubelet은 시작 시 Runtime에서 CRI로 driver를 받아야 합니다.
+- 문제가 생기기 쉬운 곳은 직접 만든 Node Image와 오래된 Runtime입니다.
+- 확인할 것은 restart가 아니라 cold boot입니다.
+- EvictionRequest는 alpha입니다. 존재는 알아 두되, 당분간은 PDB와 `preStop` hook을 계속 정비하십시오.
+- 위 내용은 모두 Preview에 근거합니다. 1.38 release notes로 다시 확인하십시오.

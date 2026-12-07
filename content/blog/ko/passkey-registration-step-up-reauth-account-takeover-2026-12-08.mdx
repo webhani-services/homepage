@@ -1,0 +1,113 @@
+---
+title: "Step-up 없는 Passkey 등록은 계정 탈취 경로입니다: 2026년 두 건의 공개 사례"
+description: "2026년에 공개된 supabase/auth와 Pocket ID 사례는 재인증이 충분하지 않은 상태에서 Passkey를 추가하거나 인가하는 문제였습니다. Step-up 인증, 최신성 검사, Credential 추가 알림에 대한 실무 체크리스트를 정리합니다."
+date: "2026-12-08"
+status: "published"
+tags: ["Security", "Passkeys", "WebAuthn", "Authentication", "JWT"]
+thumbnail: ""
+author: "webhani"
+slug: "passkey-registration-step-up-reauth-account-takeover-2026-12-08"
+---
+
+Passkey는 로그인 단계에서 피싱에 강합니다. 그렇다고 주변의 계정 관리 흐름까지 안전해지는 것은 아닙니다. 2026년 중반의 두 건은 같은 약점을 서로 다른 각도에서 보여 줍니다. 사용자가 Credential을 추가하거나 민감한 작업을 인가하는 단계에서, 정당한 사용자가 실제로 그 자리에 있다는 증명을 요구하지 않았습니다.
+
+아래 내용은 공개된 advisory와 요약을 근거로 합니다. 정확한 조건과 영향 Version은 원문에서 확인하시기 바랍니다.
+
+## 두 가지 사례
+
+**supabase/auth의 Passkey 등록.** Anthropic red-team findings 사이트에 올라온 Coordinated Disclosure(참조 번호 ANT-2026-0JJXMV3G, 2026년 8월 공개)는 Step-up 인증 없이 Passkey를 등록할 수 있는 문제를 다룹니다. 해당 글에서 권장하는 대책은 새 Passkey를 추가하기 전에 재인증을 요구하는 것, 그리고 Credential이 추가될 때마다 사용자에게 알리는 것입니다.
+
+**Pocket ID의 JWT 최신성 검사.** 2026년 7월 하순의 GitHub advisory(GHSA-hp74-gm6m-2qm5)는 JWT 최신성 검사가 어떤 로그인 방식이든 통과시키는 문제입니다. 민감한 작업에는 최근 Passkey 인증을 요구하려는 의도였기 때문에, 어떤 방식이든 최근 로그인이면 통과하는 구현은 Step-up을 무력화했습니다.
+
+두 사례의 공통된 교훈은 "인증된 Session"과 "최근에 본인임을 증명한 상태"가 다르다는 것입니다.
+
+## 왜 탈취 경로가 되는가
+
+Session cookie나 Access token을 훔친 공격자가 무엇을 할 수 있는지 생각해 보십시오. Step-up이 없다면 다음이 가능합니다.
+
+1. 피해자 계정에 자신의 Passkey를 등록합니다.
+2. 피해자가 로그아웃하거나 Password를 바꾸거나 원래 Session이 만료되어도 접근을 유지합니다.
+3. 경우에 따라 피해자의 Credential을 삭제합니다.
+
+Session 탈취는 기간이 제한된 문제입니다. 탈취한 Session에 영속적인 Credential이 더해지면 지속적인 탈취가 됩니다. 새 Authenticator 등록은 제한적인 피해가 지속적인 피해로 바뀌는 순간이므로, 시스템에서 가장 강한 검사를 두어야 하는 지점입니다.
+
+## Step-up이 의미하는 것
+
+Step-up 인증이란 특정 민감한 작업에 대해 사용자가 다시, 최근에, 허용된 방식으로 본인임을 증명하게 하는 것입니다. 중요한 속성은 세 가지입니다.
+
+**최신성.** 증명은 최근 것이어야 합니다. 시간 창(보통 5~10분)을 정하고 Server에서 강제합니다.
+
+**방식의 강도.** 보호 대상 Credential과 같거나 더 강한 방식으로 증명해야 합니다. Passkey 등록 조건이 "10분 이내의 아무 로그인"이라면 이메일 링크로 만든 Session도 통과합니다. 어떤 방식을 인정할지 정하십시오.
+
+**작업과의 결합.** 증명은 해당 Session에 묶여야 하고, 가능하면 한 번의 작업에서 소모되어야 합니다. 무엇에든 재사용할 수 있는 상태는 피합니다.
+
+## Server 측 검사 예시
+
+JWT 기반 구성에서는 인증 시각과 인증 방식을 직접 통제하는 Claim에 담고 둘 다 검증합니다. 자사 인증 Server가 발급하는 Claim만 사용한 TypeScript 예시입니다.
+
+```ts
+type Claims = {
+  sub: string;
+  auth_time: number; // 마지막 대화형 인증의 시각 (epoch 초)
+  amr: string[];     // 사용한 인증 방식. 예: ["pwd"], ["webauthn"]
+};
+
+const STEP_UP_WINDOW_SECONDS = 300;
+const ACCEPTED_FOR_CREDENTIAL_CHANGE = new Set(["webauthn", "otp"]);
+
+export function assertStepUp(claims: Claims, now = Math.floor(Date.now() / 1000)) {
+  const fresh = now - claims.auth_time <= STEP_UP_WINDOW_SECONDS;
+  const strongEnough = claims.amr.some((m) => ACCEPTED_FOR_CREDENTIAL_CHANGE.has(m));
+
+  if (!fresh || !strongEnough) {
+    // Client가 재인증 흐름을 시작할 수 있는 형태로 응답한다
+    throw new StepUpRequired({ maxAge: STEP_UP_WINDOW_SECONDS });
+  }
+}
+```
+
+주의할 점이 두 가지 있습니다. 첫째, `auth_time`은 대화형 인증이 있었을 때만 갱신해야 하며, Refresh token으로 Access token을 다시 발급할 때 갱신하면 안 됩니다. 갱신하면 탈취된 Session을 refresh하는 것만으로 "최신"처럼 보입니다. 둘째, `amr`은 인증 Server가 발급하고 Token 서명에 포함되어야 하며, Client가 보낸 값을 써서는 안 됩니다.
+
+OpenID Connect에는 이 목적을 위한 `auth_time`, `amr`, `max_age`가 정의되어 있습니다. 이름을 새로 만들지 말고 이것을 사용하십시오.
+
+## Step-up을 요구해야 하는 작업
+
+최소한 다음 작업이 해당됩니다.
+
+- Passkey 등 Authenticator의 추가, 삭제, 이름 변경
+- 계정 이메일이나 전화번호 변경
+- 다중 인증 비활성화
+- API key와 Recovery code의 생성 및 폐기
+- Password가 남아 있는 경우 Password 변경
+
+계정 복구를 제공한다면 같은 논리를 적용합니다. 복구 경로가 대체하려는 Credential보다 약해서는 안 됩니다.
+
+## 알림과 가시성
+
+Step-up은 승인되지 않은 Credential이 추가될 가능성을 낮춥니다. 알림은 그럼에도 추가되었을 때 피해를 줄입니다.
+
+- **Credential이 변경될 때마다 이메일로 알립니다.** Device와 대략적인 위치, 검토 링크를 포함합니다.
+- **설정 화면에 Credential의 생성 시각과 마지막 사용 시각을 표시합니다.** 낯선 항목이 눈에 띕니다.
+- **Credential 관련 Event를 감사 로그에 남깁니다.** 새 Passkey 추가 직후 기존 Passkey가 삭제되는 패턴 등을 알림 대상으로 삼습니다.
+- **새로 추가한 Credential을 복구에 쓸 수 있게 되기까지 짧은 지연이나 추가 확인을 두는 것을 고려합니다.**
+
+## 검토 체크리스트
+
+직접 구현했든 Library나 호스팅 서비스를 쓰든, 다음을 확인하십시오.
+
+1. 모든 Credential 관리 Endpoint가 Server 측 Step-up 검사를 호출하는가.
+2. 그 검사가 최신성과 방식을 모두 강제하는가.
+3. Token refresh에서 원래의 `auth_time`이 유지되고 초기화되지 않는가.
+4. 더 약한 방식(이메일 링크, 소셜 로그인)으로 만든 Session이 Passkey를 추가할 수 있는가.
+5. Credential 추가와 삭제마다 알림이 가는가.
+6. 오래된 Session과 약한 방식의 Session이 거부되는 Test가 있는가.
+
+마지막 항목은 대부분의 팀이 건너뛰는 부분입니다. 이 버그는 정상 경로에 있는 경우가 드물기 때문에, 부정 케이스 Test를 작성하십시오.
+
+## 정리
+
+- Passkey는 로그인을 지켜 주지만, 등록 Endpoint가 유효한 Session이면 무엇이든 신뢰하면 그 보호가 무너집니다.
+- Credential과 복구 변경에는 최근의 충분히 강한 재인증을 요구하십시오.
+- `auth_time`과 `amr`은 Server가 발급하고, 서명되며, Token refresh를 거쳐도 유지되도록 하십시오.
+- Credential 변경은 모두 사용자에게 알리십시오.
+- Library나 호스팅 인증을 사용한다면 위 advisory와 release notes를 대조해 사용 중인 Version에 수정이 포함되어 있는지 확인하십시오.

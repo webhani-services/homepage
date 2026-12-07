@@ -1,0 +1,88 @@
+---
+title: "Kubernetes 1.38 Ships December 16: The Kubelet Now Depends on Your Container Runtime for cgroup Driver"
+description: "Per the 1.38 preview, the legacy kubelet cgroup driver setting is turned off by default, so nodes need a container runtime that reports its driver over the CRI before the kubelet starts. Plus the alpha EvictionRequest API and a pre-upgrade node check."
+date: "2026-12-08"
+status: "published"
+tags: ["Kubernetes", "DevOps", "Cloud Infrastructure", "Upgrade Planning", "containerd"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-cgroup-driver-cri-evictionrequest-node-readiness-2026-12-08"
+---
+
+Kubernetes v1.38 is planned for December 16, 2026. We covered feature-gate removals when the beta shipped. This post is about two items from the official 1.38 sneak peek that matter for node operations: a change in how the kubelet learns its cgroup driver, and a new alpha API for graceful pod eviction.
+
+The sneak peek is a preview, not a commitment. Confirm the details against the final release notes before acting.
+
+## The cgroup driver change
+
+The kubelet and the container runtime must agree on the cgroup driver, usually `systemd` or `cgroupfs`. A mismatch causes confusing failures, so for years administrators set the driver in the kubelet configuration and separately in the runtime configuration.
+
+Since Kubernetes 1.34, the CRI has let the runtime report its recommended driver, and the kubelet can use that value (KEP-4033). According to the preview, 1.38 turns off the legacy mechanism by default, where the kubelet relies on its own `cgroupDriver` setting. The practical consequence the preview describes is that nodes depend on the runtime being up and answering that CRI call when the kubelet starts. A report from iThome adds that the kubelet stops with an error if it cannot obtain the driver after several attempts.
+
+Why this matters operationally:
+
+- **Startup ordering.** If your node images start the kubelet before containerd or CRI-O is ready, you may see a node fail to join where it previously worked.
+- **Old runtimes.** A runtime version that does not implement the CRI call will not provide a driver. Check your containerd or CRI-O version against its release notes.
+- **Custom node images.** Teams that bake the kubelet config themselves are most exposed, because managed node groups usually handle this for you.
+
+The preview describes a temporary way to keep the legacy behavior, with removal planned for a later release. Treat that as a bridge for the upgrade window, not a destination.
+
+## Check your nodes before the upgrade
+
+You can see what each node uses today. On a node:
+
+```bash
+# Kubelet's configured driver (may be unset if you rely on the runtime)
+grep -i cgroupDriver /var/lib/kubelet/config.yaml
+
+# containerd: is SystemdCgroup enabled for runc?
+containerd config dump | grep -n SystemdCgroup
+
+# Is the runtime running before kubelet in the boot order?
+systemctl show kubelet -p After -p Requires | tr ' ' '\n' | grep -E 'containerd|crio'
+```
+
+If the kubelet config and the runtime config disagree today, fix that first, independent of 1.38. If the kubelet unit does not declare an ordering dependency on the runtime, add one in a test environment and verify a cold boot:
+
+```ini
+# /etc/systemd/system/kubelet.service.d/10-after-runtime.conf
+[Unit]
+After=containerd.service
+Wants=containerd.service
+```
+
+Adjust the unit name for CRI-O. Then reboot a canary node and confirm it reaches `Ready` without manual intervention. A cold boot is the case that matters, since a warm restart hides ordering problems.
+
+For managed Kubernetes (EKS, GKE, AKS), your provider's AMI or node image normally handles this, but custom launch templates and user data deserve a look.
+
+## EvictionRequest (alpha)
+
+The second item is the EvictionRequest API (KEP-4563), planned as alpha. Today, draining a node evicts pods through the Eviction API, and an application's only protection is a PodDisruptionBudget plus its termination grace period. An application that needs to finish a job, hand off leadership, or move data first has to rely on `preStop` hooks and signal handling.
+
+The proposal gives applications a way to take part in the process before eviction is carried out, while keeping the existing eviction path. Because it is alpha, it will be off by default and its shape may change. We would not build production behavior on it yet, but it is worth knowing about if you run stateful or long-running workloads where drains are painful:
+
+- Batch workers that lose hours of work on eviction
+- Stateful services that need an orderly handoff
+- Workloads with expensive warm-up (large model loads, caches)
+
+Until it matures, the current best practice stays the same: right-sized PodDisruptionBudgets, a realistic `terminationGracePeriodSeconds`, and `preStop` hooks that actually drain.
+
+## Other items to read about
+
+The preview also mentions partitionable devices for Dynamic Resource Allocation (KEP-4815) moving toward stable, and changes to swap behavior with pod-level resources on `LimitedSwap` nodes. Teams running GPU or accelerator workloads should read those sections. Sysdig's 1.38 security overview lists additional items such as TLS credentials for gRPC probes; check it for your own threat model.
+
+## Upgrade plan we would use
+
+1. **Inventory runtimes and versions** on every node pool, including any pools built from custom images.
+2. **Verify kubelet and runtime cgroup settings agree**, and add the runtime ordering dependency where missing.
+3. **Cold-boot a canary node** on a 1.38 build in a non-production cluster as soon as the release is available.
+4. **Read the final release notes' urgent upgrade notes** before touching production. Wait for the first patch release if your risk tolerance is low.
+5. **Roll node pools gradually**, watching for nodes that stay `NotReady` after boot.
+
+## Takeaways
+
+- 1.38's legacy cgroup driver setting is reported to be off by default; the kubelet then needs the runtime to answer over the CRI at startup.
+- Custom node images and old runtime versions are the likely trouble spots.
+- Test a cold boot, not a restart.
+- EvictionRequest is alpha. Know it exists; keep investing in PDBs and `preStop` hooks for now.
+- Everything above comes from a preview. Re-verify against the 1.38 release notes.

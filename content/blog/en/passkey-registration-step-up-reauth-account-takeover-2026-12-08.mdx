@@ -1,0 +1,113 @@
+---
+title: "Passkey Registration Without Step-Up Is an Account Takeover Path: What Two 2026 Disclosures Teach"
+description: "Two 2026 disclosures, one in supabase/auth and one in Pocket ID, involve adding or authorizing passkeys without proper re-authentication. A practical checklist for step-up authentication, freshness checks, and credential-added notifications."
+date: "2026-12-08"
+status: "published"
+tags: ["Security", "Passkeys", "WebAuthn", "Authentication", "JWT"]
+thumbnail: ""
+author: "webhani"
+slug: "passkey-registration-step-up-reauth-account-takeover-2026-12-08"
+---
+
+Passkeys are phishing-resistant at login. That does not make the surrounding account-management flows safe. Two disclosures from mid-2026 show the same weakness from different angles: the step where a user adds a credential, or authorizes a sensitive action, did not require proof that the legitimate user was actually present.
+
+We are describing these from public advisories and summaries; read the originals for exact conditions and affected versions.
+
+## The two cases
+
+**supabase/auth, passkey registration.** A coordinated disclosure listed on Anthropic's red-team findings site (reference ANT-2026-0JJXMV3G, revealed in August 2026) describes passkey registration that skipped step-up authentication. The recommended fixes in the write-up are to require re-authentication before a new passkey can be added, and to notify the user whenever a credential is added.
+
+**Pocket ID, JWT freshness.** A GitHub advisory from late July 2026 (GHSA-hp74-gm6m-2qm5) describes a freshness check on a JWT that accepted any login method. Since the intended requirement was a recent passkey authentication for sensitive operations, accepting a recent login of any kind defeated the step-up.
+
+The shared lesson: an authenticated session is not the same as a recently proven user.
+
+## Why this is an account takeover path
+
+Consider what an attacker with a stolen session cookie or access token can do. Without step-up, they can:
+
+1. Register their own passkey on the victim's account.
+2. Keep access after the victim logs out, rotates a password, or the original session expires.
+3. Potentially remove the victim's credentials.
+
+A stolen session is a bounded problem. A stolen session plus a persistent credential is a durable takeover. Registration of a new authenticator is the moment where bounded turns into durable, so it deserves the strongest check in your system.
+
+## What step-up should mean
+
+Step-up authentication means that for specific sensitive operations, the user must prove identity again, recently, and by an acceptable method. Three properties matter.
+
+**Recency.** The proof must be recent. Define a window (five to ten minutes is common) and enforce it on the server.
+
+**Method strength.** The proof must come from a method at least as strong as the credential being protected. If a passkey registration only requires "any login in the last ten minutes", a session created from an email link may satisfy it. Decide which methods qualify.
+
+**Binding to the operation.** The proof should be tied to this session and, ideally, consumed by one operation rather than reusable for anything.
+
+## A server-side check
+
+In a JWT-based setup, put the authentication time and method into claims you control, and check both. A sketch in TypeScript using only claims your own auth server issues:
+
+```ts
+type Claims = {
+  sub: string;
+  auth_time: number; // seconds since epoch of last interactive auth
+  amr: string[];     // authentication methods used, e.g. ["pwd"], ["webauthn"]
+};
+
+const STEP_UP_WINDOW_SECONDS = 300;
+const ACCEPTED_FOR_CREDENTIAL_CHANGE = new Set(["webauthn", "otp"]);
+
+export function assertStepUp(claims: Claims, now = Math.floor(Date.now() / 1000)) {
+  const fresh = now - claims.auth_time <= STEP_UP_WINDOW_SECONDS;
+  const strongEnough = claims.amr.some((m) => ACCEPTED_FOR_CREDENTIAL_CHANGE.has(m));
+
+  if (!fresh || !strongEnough) {
+    // Respond so the client can start a re-authentication ceremony
+    throw new StepUpRequired({ maxAge: STEP_UP_WINDOW_SECONDS });
+  }
+}
+```
+
+Two details deserve attention. First, `auth_time` must update only on an interactive authentication, not when a refresh token mints a new access token; otherwise a refreshed stolen session looks fresh. Second, the `amr` list must come from your auth server and be covered by the token signature, never from a client-supplied field.
+
+OpenID Connect defines `auth_time`, `amr`, and `max_age` for this purpose, so you can use those names rather than inventing your own.
+
+## Operations that should require step-up
+
+At minimum:
+
+- Adding, removing, or renaming a passkey or other authenticator
+- Changing the account email or phone number
+- Disabling multi-factor authentication
+- Generating or revoking API keys and recovery codes
+- Changing the password where one still exists
+
+If you offer account recovery, apply the same logic: recovery should not be a weaker path than the credential it replaces.
+
+## Notifications and visibility
+
+Step-up reduces the chance of an unauthorized credential being added. Notification limits the damage when it happens anyway.
+
+- **Email the user on every credential change**, including the device and approximate location, with a link to review credentials.
+- **Show credential creation time and last-used time** in settings so unfamiliar entries stand out.
+- **Log credential events** to your audit trail, and alert on patterns such as a new passkey followed immediately by removal of an old one.
+- **Consider a short delay or extra confirmation** before a newly added credential can be used for recovery.
+
+## A review checklist
+
+Run this against your own implementation, whether you built it or use a library or hosted service:
+
+1. Does every credential-management endpoint call a server-side step-up check?
+2. Does the check enforce both recency and method?
+3. Does token refresh preserve the original `auth_time` rather than resetting it?
+4. Can a session created by a weaker method (email link, social login) add a passkey?
+5. Is there a notification on every credential add and removal?
+6. Are there tests where a stale session and a weak-method session are rejected?
+
+The last item is the one most teams skip. Write the negative tests; the happy path is rarely where this bug lives.
+
+## Takeaways
+
+- Passkeys protect login, but the registration endpoint can undo that protection if it trusts any live session.
+- Require recent, sufficiently strong re-authentication for credential and recovery changes.
+- Keep `auth_time` and `amr` server-issued, signed, and stable across token refresh.
+- Notify users on every credential change.
+- If you use a library or hosted auth, check its release notes against the advisories above and confirm your version includes the fixes.

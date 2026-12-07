@@ -1,0 +1,88 @@
+---
+title: "Kubernetes 1.38 は 12/16 リリース予定:kubelet の cgroup driver が Container Runtime 依存になる"
+description: "1.38 のプレビューによると、kubelet 側の旧 cgroup driver 設定がデフォルトで無効になり、kubelet 起動時に Container Runtime が CRI 経由で driver を返せることが前提になります。alpha の EvictionRequest API と、アップグレード前のノード確認方法も整理します。"
+date: "2026-12-08"
+status: "published"
+tags: ["Kubernetes", "DevOps", "Cloud Infrastructure", "Upgrade Planning", "containerd"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-cgroup-driver-cri-evictionrequest-node-readiness-2026-12-08"
+---
+
+Kubernetes v1.38 は 2026 年 12 月 16 日にリリース予定です。beta のタイミングでは feature gate の削除について書きました。今回は、公式の 1.38 Sneak Peek からノード運用に影響しそうな 2 点を取り上げます。kubelet が cgroup driver を知る方法の変更と、Pod の graceful eviction に関する alpha の新 API です。
+
+Sneak Peek はあくまでプレビューで、確定事項ではありません。実際の対応は最終版の release notes で確認してください。
+
+## cgroup driver の変更
+
+kubelet と Container Runtime は、`systemd` か `cgroupfs` かといった cgroup driver で合意している必要があります。食い違うと原因の分かりにくい障害になるため、これまでは kubelet の設定と Runtime の設定の両方で個別に driver を指定してきました。
+
+Kubernetes 1.34 以降、CRI 経由で Runtime が推奨 driver を返し、kubelet がその値を使えるようになっています(KEP-4033)。プレビューによると、1.38 では kubelet 自身の `cgroupDriver` 設定に頼る旧来の仕組みがデフォルトで無効になります。プレビューが述べる実際の影響は、kubelet 起動時に Runtime が起動済みで、CRI の該当呼び出しに応答できることが前提になる、という点です。iThome の報道では、数回試行しても driver を取得できない場合、kubelet はエラーで停止するとされています。
+
+運用上の注意点は次のとおりです。
+
+- **起動順序。** ノードイメージで containerd や CRI-O の準備が整う前に kubelet が起動する構成だと、これまで動いていたノードがクラスタに参加できなくなる可能性があります。
+- **古い Runtime。** 該当の CRI 呼び出しを実装していない Runtime は driver を返せません。containerd や CRI-O のバージョンを release notes で確認してください。
+- **自作のノードイメージ。** kubelet 設定を自分で埋め込んでいるチームが最も影響を受けやすいです。Managed node group では通常、プロバイダー側が処理します。
+
+プレビューには、旧来の挙動を一時的に維持する方法があり、将来のリリースで削除される予定だと書かれています。これはアップグレード期間をしのぐための橋渡しであり、最終的な設定先ではないと考えるべきです。
+
+## アップグレード前にノードを確認する
+
+現在、各ノードがどの設定を使っているかは確認できます。ノード上で次を実行します。
+
+```bash
+# kubelet に設定されている driver(Runtime に任せている場合は未設定のことがある)
+grep -i cgroupDriver /var/lib/kubelet/config.yaml
+
+# containerd:runc で SystemdCgroup が有効か
+containerd config dump | grep -n SystemdCgroup
+
+# kubelet より先に Runtime が起動する順序になっているか
+systemctl show kubelet -p After -p Requires | tr ' ' '\n' | grep -E 'containerd|crio'
+```
+
+kubelet の設定と Runtime の設定が現時点で食い違っているなら、1.38 とは関係なくまず直してください。kubelet の unit が Runtime への順序依存を宣言していない場合は、検証環境で追加し、cold boot で確認します。
+
+```ini
+# /etc/systemd/system/kubelet.service.d/10-after-runtime.conf
+[Unit]
+After=containerd.service
+Wants=containerd.service
+```
+
+CRI-O の場合は unit 名を読み替えてください。そのうえで Canary ノードを再起動し、手作業なしで `Ready` になることを確認します。順序の問題は warm restart では隠れてしまうため、確認すべきは cold boot です。
+
+EKS、GKE、AKS などの Managed Kubernetes では、通常プロバイダーの AMI やノードイメージが対応しますが、カスタムの Launch Template や user data を使っている場合は見直しておいてください。
+
+## EvictionRequest(alpha)
+
+2 つ目は alpha として予定されている EvictionRequest API(KEP-4563)です。現在、ノードの drain は Eviction API で Pod を退避させます。アプリケーション側の保護手段は PodDisruptionBudget と termination grace period 程度で、ジョブの完了、リーダーの引き継ぎ、データの移動などが必要な場合は `preStop` hook とシグナル処理に頼るしかありません。
+
+この提案は、既存の eviction の流れを維持したまま、退避が実行される前にアプリケーションが関与できる仕組みを与えるものです。alpha なのでデフォルトは無効で、仕様も変わり得ます。本番の挙動をこれに依存させるのはまだ早いですが、drain がつらいワークロードを抱えているなら知っておく価値があります。
+
+- 退避されると数時間分の処理を失うバッチワーカー
+- 順序立てた引き継ぎが必要な Stateful なサービス
+- ウォームアップが重いワークロード(大きなモデルのロード、Cache など)
+
+成熟するまでは、適切な大きさの PodDisruptionBudget、現実的な `terminationGracePeriodSeconds`、実際に drain 処理をする `preStop` hook という現行のベストプラクティスを続けてください。
+
+## ほかに読んでおきたい項目
+
+プレビューでは、Dynamic Resource Allocation の partitionable devices(KEP-4815)の stable への前進や、`LimitedSwap` ノードで pod-level resources を使う場合の swap 挙動の変更にも触れています。GPU やアクセラレータを使うチームは該当部分を読んでください。Sysdig の 1.38 セキュリティ概要には gRPC probe の TLS 認証情報などが挙がっているので、自社の脅威モデルに照らして確認すると良いでしょう。
+
+## 弊社が採る手順
+
+1. **すべての Node pool の Runtime とバージョンを棚卸しする。** カスタムイメージから作った pool も含めます。
+2. **kubelet と Runtime の cgroup 設定が一致していることを確認し、** Runtime への順序依存がなければ追加します。
+3. **リリース後すぐに、非本番クラスタの 1.38 ビルドで Canary ノードを cold boot する。**
+4. **本番に触る前に、最終版 release notes の urgent upgrade notes を読む。** リスク許容度が低ければ最初の patch release を待ちます。
+5. **Node pool を段階的に更新し、** 起動後に `NotReady` のまま残るノードがないか監視します。
+
+## まとめ
+
+- 1.38 では旧 cgroup driver 設定がデフォルトで無効になると報じられており、kubelet は起動時に Runtime から CRI 経由で driver を得る必要があります。
+- 問題が出やすいのは、自作ノードイメージと古い Runtime です。
+- 確認するのは restart ではなく cold boot です。
+- EvictionRequest は alpha です。存在は押さえつつ、当面は PDB と `preStop` hook を整備し続けてください。
+- 上記はすべてプレビューに基づきます。1.38 の release notes で再確認してください。
