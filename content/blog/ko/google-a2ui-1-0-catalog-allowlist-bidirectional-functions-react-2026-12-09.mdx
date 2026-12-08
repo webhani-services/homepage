@@ -1,0 +1,80 @@
+---
+title: "A2UI 1.0, React 팀을 위한 정리: Catalog는 Allowlist, 양방향 Function Call"
+description: "Google의 A2UI가 1.0에 도달했습니다. 양방향 function call과 catalog 구조를 정리하고, Catalog를 신뢰 경계로 설계하는 방법을 설명합니다."
+date: "2026-12-09"
+status: "published"
+tags: ["AI", "A2UI", "React", "Generative UI", "보안"]
+thumbnail: ""
+author: "webhani"
+slug: "google-a2ui-1-0-catalog-allowlist-bidirectional-functions-react-2026-12-09"
+---
+
+에이전트의 응답은 여전히 텍스트가 중심이지만, 실제로는 Form이나 날짜 선택기, Chart로 돌려주는 편이 나은 경우가 많습니다. A2UI는 에이전트가 UI를 "데이터"로 기술하고, Host Application이 자체 Component로 렌더링하는 Google의 오픈 프로토콜입니다. 2026년 11월에 첫 안정 버전인 1.0이 발표되었습니다. 0.9는 이전 글에서 다루었으므로, 이번에는 React Frontend를 운영하는 팀에게 1.0이 무엇을 바꾸는지에 집중합니다.
+
+프로토콜 동작은 Google의 발표와 a2ui.org의 Specification을 근거로 합니다. 2차 자료는 날짜나 Sandbox 관련 설명이 서로 다르기 때문에, 명세에 적힌 내용만 전제로 삼았습니다.
+
+## 프로토콜의 핵심
+
+에이전트는 코드를 보내지 않습니다. 어떤 Component를, 어떤 Property로, 어떤 데이터에 바인딩해 보여 줄지를 선언적으로 기술해 보냅니다. Client는 Component 이름을 자체 구현에 연결합니다. Renderer는 React, Angular, Lit, Flutter, SwiftUI용이 있고, 에이전트 측 SDK는 Python, TypeScript, Dart용이 있습니다.
+
+운영 환경에서 중요한 점은 두 가지입니다.
+
+- **포맷은 데이터이며 실행 코드가 아닙니다.** `eval`할 대상이 없습니다.
+- **Catalog는 Client가 소유합니다.** Catalog는 Client가 렌더링하거나 실행하기로 동의한 Component와 함수의 목록입니다. 범위 밖의 요청은 거부하는 것이 기본입니다.
+
+## 1.0에서 추가된 것
+
+핵심은 양방향 function call입니다. 명세에는 Renderer가 에이전트 측 함수를 호출하는 메시지와, 에이전트가 Renderer 측 함수를 호출하는 메시지가 각각 응답 메시지와 함께 정의되어 있습니다. 호출은 Runtime에 catalog 정의와 대조되며, Renderer 쪽 catalog에 등록되지 않은 함수 이름은 에이전트 측 함수로 취급됩니다.
+
+실시간 데이터가 필요한 Widget에서 효과가 큽니다. 예를 들어 예약 Picker의 빈 시간을 확인하려면 지금까지는 에이전트 Turn 전체를 다시 돌려야 했습니다. function call을 쓰면 UI가 좁은 질문을 던지고 좁은 답을 받을 수 있어, 모델이 화면을 다시 생성하지 않아도 됩니다. Latency가 줄고 지불하는 Token도 줄어듭니다.
+
+또한 catalog는 여러 출처의 Component를 섞어 쓸 수 있고, 개별 Component나 함수 호출에 catalog 식별자를 지정할 수 있습니다. Design System과 서드파티 Widget을 함께 쓸 때 유용합니다.
+
+Gemini는 출시 시점에 0.9.1을 지원했고, 1.0 지원은 진행 중이라고 설명됩니다. Gemini를 대상으로 한다면 1.0 전용 기능에 의존하기 전에 지원 여부를 확인하십시오. React 쪽 Processor는 이전 버전의 메시지도 받아 준다고 알려져 있어 혼합 환경에서 도움이 됩니다.
+
+## Catalog를 신뢰 경계로 다루기
+
+생성형 UI에서 실제로 위험한 것은 에이전트가 악성 코드를 작성하는 일이 아닙니다. 신뢰할 수 없는 텍스트에 유도된 에이전트가, 공개할 생각이 없던 Component나 함수를 요청하는 일입니다. Catalog에 있는 `SubmitPayment` 같은 Component는 곧 "권한"이며, Prompt Injection은 이를 호출하게 만들려고 합니다.
+
+React 쪽 구성 예시입니다. A2UI 패키지의 API가 아니라, 저희가 사용하는 Wrapper 패턴입니다.
+
+```tsx
+import type { ComponentType } from "react";
+
+type CatalogEntry = {
+  component: ComponentType<any>;
+  // 상태를 변경하는 항목은 반드시 사용자의 명시적 확인을 요구한다
+  requiresConfirmation: boolean;
+};
+
+const catalog: Record<string, CatalogEntry> = {
+  Card: { component: Card, requiresConfirmation: false },
+  DatePicker: { component: DatePicker, requiresConfirmation: false },
+  BookingSummary: { component: BookingSummary, requiresConfirmation: true },
+};
+
+export function resolve(name: string): CatalogEntry | null {
+  // 알 수 없는 이름은 버린다. 추측이나 유사 매칭은 하지 않는다
+  return Object.hasOwn(catalog, name) ? catalog[name] : null;
+}
+```
+
+저희가 지키는 규칙은 세 가지입니다.
+
+1. **이름 기반 Allowlist와 `Object.hasOwn`.** 외부 영향을 받는 입력으로 `catalog[name]`을 그대로 조회하면 `constructor`나 `__proto__`에 걸릴 수 있습니다.
+2. **기본은 읽기 전용 Component.** 쓰기, 결제, 삭제를 수행하는 항목은 에이전트 출력이 아니라 자사 UI에서 발생한 사용자 동작을 출발점으로 합니다.
+3. **함수 인자는 직접 검증합니다.** Catalog 정의에는 호출 Schema가 있습니다. Backend에 영향을 주는 처리 전에 zod 등으로 검증하십시오.
+
+## 접근성은 여전히 우리의 책임
+
+명세에서 개별 Component가 제공하는 것 외에 별도의 접근성 메커니즘은 찾지 못했습니다. 에이전트가 자사 Component로 Layout을 조립하는 이상, 결과물의 품질은 Component에 달려 있습니다. Label, Focus 순서, 오류 표시는 Component 내부에 두어 어떤 조합에서도 깨지지 않게 하십시오. 직접 만든 화면뿐 아니라 생성된 화면도 키보드와 Screen Reader로 점검해야 합니다.
+
+## 지금 도입해야 할까
+
+프로젝트에서의 저희 판단입니다.
+
+- **적합:** 사내 Tool, 지원 Console, 예약·접수 Flow처럼 유용한 Widget이 소수이고 Design System을 직접 관리하는 경우.
+- **현재는 부적합:** 한 번의 오조작 비용이 크고 UI에 확인 단계를 넣을 수 없는 영역.
+- **저비용 첫 단계:** 읽기 전용 Component 5~10개로 catalog를 만들고, 에이전트가 요약과 표를 렌더링하게 합니다. 동작 기능을 추가하기 전에 사용자가 채팅 텍스트보다 선호하는지 측정합니다.
+
+프로토콜은 아직 젊고, Gemini의 지원 시차가 보여 주듯 Ecosystem도 따라가는 중입니다. Renderer 설정에서 프로토콜 버전을 고정하고, 알 수 없는 Component 이름이 담긴 메시지가 렌더링되지 않고 폐기되는지 확인하는 통합 Test를 하나 작성해 두기를 권합니다.

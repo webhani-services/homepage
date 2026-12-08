@@ -1,0 +1,78 @@
+---
+title: "Vitest 5 Upgrade Checklist: Mock Defaults, Config Lookup and Snapshot Churn"
+description: "Vitest 5 raises the Node.js floor and tightens several defaults. A practical order of operations for upgrading a TypeScript project without a week of red CI."
+date: "2026-12-09"
+status: "published"
+tags: ["Testing", "Vitest", "TypeScript", "CI/CD", "Node.js"]
+thumbnail: ""
+author: "webhani"
+slug: "vitest-5-upgrade-checklist-mock-defaults-config-lookup-2026-12-09"
+---
+
+Vitest 5.0 shipped in September 2026, and the 5.x line is now on patch releases with a 5.2 beta in circulation. Most teams we talk to have not moved yet, usually because "tests are fast enough" and nobody wants a migration PR that touches hundreds of files. The release is mostly about stricter defaults, which means the work is in finding what quietly changes meaning, not in rewriting tests.
+
+This post is a checklist built from the release announcement and third-party migration write-ups. Those secondary sources disagree in places, so confirm each item against the official migration guide before merging.
+
+## Prerequisites first
+
+Vitest 5 requires Node.js 22.12 or newer and Vite 6.4 or newer. If your CI images or `.nvmrc` still say Node 20, that is a separate change. Make it its own PR, merge it, and let it bake. Mixing a runtime bump with a test-runner bump makes failures hard to attribute.
+
+```bash
+node --version        # >= 22.12
+npm ls vite           # >= 6.4
+```
+
+## The defaults that change behavior
+
+The announcement describes a handful of changes that can fail a test or a config on the first run. The ones we would check first:
+
+**Mocks are cleared before each test by default.** If a test relied on a mock keeping call history from a previous test, it will now see an empty history. This is usually a hidden coupling between tests, and the fix is to make each test arrange its own state. If you need time to fix, you can state your preferred behavior explicitly:
+
+```ts
+// vitest.config.ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: {
+    // Be explicit so the intent survives future default changes.
+    clearMocks: true,
+    restoreMocks: true,
+  },
+});
+```
+
+Setting these explicitly is worth doing even if you like the new default. A config that spells out its mock policy does not depend on release notes.
+
+**Config lookup stops at the project boundary.** Vitest no longer walks up into parent directories to find a config file. Monorepos that kept one shared config at the root and ran tests from package directories will see "no config" behavior. Point to it explicitly:
+
+```bash
+vitest run --config ../../vitest.shared.ts
+```
+
+or add a small per-package config that re-exports the shared one using `mergeConfig`.
+
+**`toThrow('')` matches any error.** An assertion that meant "throws with an empty message" now passes for every thrown error. Search for it:
+
+```bash
+grep -rn "toThrow('')\|toThrow(\"\")" src
+```
+
+Replace each with an explicit pattern or an error class, depending on what the test intended.
+
+**CI artifact paths and snapshot titles.** Output moves under `.vitest/`, and a change to the test title format means some snapshot files will need regenerating. Update your CI artifact upload paths, and review the snapshot diff as a separate commit. Do not run `vitest -u` blindly: review that only titles changed, not values.
+
+## Upgrade order that keeps CI green
+
+1. Land the Node.js 22 and Vite bumps first.
+2. Add explicit mock settings and an explicit config path on the existing Vitest version, when possible. This turns the migration into smaller, independent diffs.
+3. Bump to Vitest 5 on a branch and run the suite. Triage failures into three buckets: hidden test coupling, config lookup, and snapshot titles.
+4. Update the CI artifact paths.
+5. Regenerate snapshots in a dedicated commit and review it.
+
+## Optional extras worth a look
+
+The release introduces a Trace View for Browser Mode, and a `vitest doctor` command that tries alternative configurations and suggests settings that could make runs faster. The project's own benchmarks, as relayed by secondary coverage, report most setups running about 8 to 25 percent faster, with VM pools gaining more. We have not reproduced those numbers on client suites, so treat them as a reason to measure, not a promise. Run `vitest doctor` once, read its suggestions, and apply only those you can explain.
+
+## What we would do on a client project
+
+A typical TypeScript web application with a few thousand unit tests is a half-day migration if the Node version is already current, and the failures are mostly the mock-history coupling. The value is not speed alone. Stricter defaults surface tests that pass by accident, and removing them is cheaper now than during an incident. Schedule it between feature work, keep it to one PR per step above, and keep the snapshot churn out of the logic changes so reviewers can read each diff.

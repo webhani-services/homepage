@@ -1,0 +1,78 @@
+---
+title: "Vitest 5 업그레이드 체크리스트: Mock 기본값, Config 탐색, Snapshot 변경"
+description: "Vitest 5는 Node.js 요구 버전을 올리고 여러 기본값을 엄격하게 바꿨습니다. CI를 오래 붉게 두지 않고 TypeScript 프로젝트를 이전하는 순서를 정리합니다."
+date: "2026-12-09"
+status: "published"
+tags: ["Testing", "Vitest", "TypeScript", "CI/CD", "Node.js"]
+thumbnail: ""
+author: "webhani"
+slug: "vitest-5-upgrade-checklist-mock-defaults-config-lookup-2026-12-09"
+---
+
+Vitest 5.0은 2026년 9월에 출시되었고, 현재는 5.x Patch 릴리스가 이어지며 5.2 Beta도 나와 있습니다. 하지만 저희가 만나는 팀 대부분은 아직 이전하지 않았습니다. "지금 Test도 충분히 빠르다"는 이유와, 수백 개 파일을 건드리는 Migration PR을 아무도 만들고 싶어 하지 않기 때문입니다. 이번 릴리스의 핵심은 기본값을 엄격하게 만든 것이므로, 작업의 본질은 Test를 다시 쓰는 것이 아니라 "조용히 의미가 바뀌는 것"을 찾는 일입니다.
+
+아래 내용은 공식 발표와 서드파티 Migration 글을 바탕으로 만든 체크리스트입니다. 2차 자료 사이에 불일치가 있으므로, Merge 전에 각 항목을 공식 Migration Guide에서 확인하십시오.
+
+## 먼저 전제 조건
+
+Vitest 5는 Node.js 22.12 이상과 Vite 6.4 이상을 요구합니다. CI Image나 `.nvmrc`가 아직 Node 20이라면 그것은 별개의 변경입니다. 독립된 PR로 먼저 Merge하고 한동안 지켜보십시오. Runtime 업데이트와 Test Runner 업데이트를 섞으면 실패 원인을 구분하기 어렵습니다.
+
+```bash
+node --version        # >= 22.12
+npm ls vite           # >= 6.4
+```
+
+## 동작이 바뀌는 기본값
+
+발표에는 첫 실행에서 Test나 Config를 실패시킬 수 있는 변경이 몇 가지 소개되어 있습니다. 먼저 확인할 항목은 다음과 같습니다.
+
+**각 Test 전에 Mock이 기본으로 초기화됩니다.** 이전 Test에서 쌓인 Mock 호출 이력에 의존하던 Test는 이제 빈 이력을 보게 됩니다. 대개 Test 간의 숨은 결합이며, 해결책은 각 Test가 스스로 상태를 준비하는 것입니다. 시간이 필요하다면 원하는 동작을 명시해 둘 수 있습니다.
+
+```ts
+// vitest.config.ts
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  test: {
+    // 이후 기본값이 바뀌어도 의도가 유지되도록 명시한다
+    clearMocks: true,
+    restoreMocks: true,
+  },
+});
+```
+
+새 기본값이 마음에 들더라도 명시해 두는 편이 좋습니다. Mock 정책이 Config에 적혀 있으면 Release Note에 의존하지 않아도 됩니다.
+
+**Config 파일 탐색이 Project 경계에서 멈춥니다.** Vitest는 더 이상 상위 Directory로 올라가며 Config를 찾지 않습니다. Root에 공통 Config를 두고 각 Package Directory에서 Test를 실행하던 Monorepo는 "Config 없음" 동작을 보게 됩니다. 명시적으로 지정하십시오.
+
+```bash
+vitest run --config ../../vitest.shared.ts
+```
+
+또는 `mergeConfig`로 공통 Config를 다시 내보내는 작은 Config 파일을 Package마다 둘 수 있습니다.
+
+**`toThrow('')`가 모든 Error와 일치합니다.** "빈 메시지의 Error를 던진다"는 의도였던 Assertion이 어떤 Error에도 통과하게 됩니다. 검색해서 찾아내십시오.
+
+```bash
+grep -rn "toThrow('')\|toThrow(\"\")" src
+```
+
+Test의 의도에 따라 명시적인 Pattern이나 Error Class로 교체합니다.
+
+**CI Artifact 경로와 Snapshot 제목.** 출력 위치가 `.vitest/` 아래로 옮겨지고, Test 제목 형식이 바뀌어 일부 Snapshot은 재생성이 필요합니다. CI의 Artifact 업로드 경로를 갱신하고, Snapshot 차이는 별도 Commit으로 검토하십시오. `vitest -u`를 무작정 실행하지 말고, 바뀐 것이 값이 아니라 제목뿐인지 확인해야 합니다.
+
+## CI를 초록으로 유지하는 순서
+
+1. Node.js 22와 Vite 업데이트를 먼저 Merge합니다.
+2. 가능하면 기존 Vitest 버전에서 Mock 설정과 Config 경로를 명시합니다. 이전 작업이 작고 독립적인 Diff로 나뉩니다.
+3. Branch에서 Vitest 5로 올려 실행하고, 실패를 "숨은 결합", "Config 탐색", "Snapshot 제목" 세 가지로 분류합니다.
+4. CI Artifact 경로를 갱신합니다.
+5. Snapshot은 전용 Commit으로 재생성하고 검토합니다.
+
+## 살펴볼 만한 추가 기능
+
+이번 릴리스에는 Browser Mode용 Trace View와, 대체 설정을 시험해 속도를 높일 설정을 제안하는 `vitest doctor` 명령이 추가되었습니다. 프로젝트 자체 Benchmark(2차 자료 인용)에서는 대부분의 구성에서 약 8~25% 빨라지고 VM Pool에서는 더 큰 폭으로 개선된다고 합니다. 저희는 고객사 Test Suite에서 이 수치를 재현하지 못했으므로, 약속이 아니라 "측정해 볼 이유" 정도로 받아들이십시오. `vitest doctor`를 한 번 실행해 제안을 읽고, 설명할 수 있는 것만 적용하는 방식을 권합니다.
+
+## 고객 프로젝트라면 이렇게 진행합니다
+
+수천 개의 Unit Test가 있는 일반적인 TypeScript Web Application이라면, Node 버전이 이미 최신일 경우 반나절 작업이며 실패 대부분은 Mock 이력에 대한 의존입니다. 얻는 것은 속도만이 아닙니다. 엄격한 기본값은 "우연히 통과하는 Test"를 드러내고, 그것을 없애는 비용은 장애 대응 중보다 지금이 더 낮습니다. 기능 개발 사이에 위 단계별로 PR 하나씩 진행하고, Snapshot 변경은 로직 변경과 분리해 리뷰어가 각 Diff를 읽을 수 있게 하십시오.

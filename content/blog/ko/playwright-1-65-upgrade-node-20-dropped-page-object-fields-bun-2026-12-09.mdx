@@ -1,0 +1,88 @@
+---
+title: "Playwright 1.65: Node 20 지원 종료, Page Object 필드 오류, Bun 지원"
+description: "Playwright 1.65는 지원하는 Node.js 버전과, Page Object를 깨뜨릴 수 있는 Class Field 동작을 바꿨습니다. 업데이트 전에 고칠 점과 시험해 볼 만한 새 기능을 정리합니다."
+date: "2026-12-09"
+status: "published"
+tags: ["Testing", "Playwright", "E2E", "CI/CD", "TypeScript"]
+thumbnail: ""
+author: "webhani"
+slug: "playwright-1-65-upgrade-node-20-dropped-page-object-fields-bun-2026-12-09"
+---
+
+Playwright 1.65는 새 기능보다 Breaking Change가 더 중요한 릴리스입니다. Breaking Change의 개수는 서드파티 글마다 10개, 11개로 달라 일치하지 않습니다. 업그레이드 전에 공식 Release Notes를 확인하십시오. 이 글에서는 일반적인 TypeScript E2E Suite에 영향을 줄 가능성이 높은 항목과, 시험해 볼 만한 추가 기능을 다룹니다.
+
+내용은 확인할 수 있었던 범위에서는 공식 Release Notes를, 그 외에는 2차 자료를 근거로 합니다. 후자에는 별도로 표시했습니다.
+
+## Node.js: 22, 24, 26 중 선택
+
+Playwright 1.65는 더 이상 Node.js 20에서 Test하지 않습니다. 지원 대상은 22, 24, 26입니다. Node 20이 한동안 동작할 수는 있지만, "Test되지 않음"은 "지원됨"이 아니며 문제가 생겨도 수정되지 않습니다. CI가 아직 Node 20에 고정되어 있다면 Playwright 업데이트와 별개로 먼저 변경하십시오.
+
+이번 릴리스의 Docker Image Tag는 `mcr.microsoft.com/playwright:v1.65.0-noble`이며 Node.js 26이 포함되어 있다고 보고됩니다. 기존처럼 npm Package와 Image를 같은 버전으로 고정하십시오. 둘 사이의 불일치는 지금도 CI에서 "browser not found"가 발생하는 가장 흔한 원인입니다.
+
+## Page Object가 깨지는 경우
+
+가장 걸리기 쉬운 것은 Class Field 관련 변경입니다. Class Field 초기화 구문에서 `this.page`를 읽는 Page Object가 이제 예외를 던집니다. Test 파일을 Transpile할 때 `useDefineForClassFields`를 다루는 방식이 바뀐 데 따른 것입니다.
+
+이전에는 동작했지만 이제는 실패하는 패턴입니다.
+
+```ts
+import type { Page, Locator } from "@playwright/test";
+
+export class LoginPage {
+  // Constructor 본문이 실행되기 전에 this.page를 읽는다
+  readonly submit = this.page.getByRole("button", { name: "Sign in" });
+
+  constructor(private readonly page: Page) {}
+}
+```
+
+Locator를 Constructor 본문으로 옮기거나 getter로 바꿉니다.
+
+```ts
+export class LoginPage {
+  readonly submit: Locator;
+
+  constructor(private readonly page: Page) {
+    this.submit = page.getByRole("button", { name: "Sign in" });
+  }
+}
+```
+
+getter는 지연 평가되어 오래된 참조가 남을 염려가 없다는 장점이 있습니다.
+
+```ts
+get submit() {
+  return this.page.getByRole("button", { name: "Sign in" });
+}
+```
+
+영향을 받는 파일은 `this.page`를 참조하는 Field 초기화 구문을 검색하면 찾을 수 있습니다.
+
+```bash
+grep -rnE "^\s+(readonly\s+)?\w+\s*=\s*this\.page" tests/
+```
+
+이 정규식은 출발점일 뿐 전수 탐지를 보장하지 않습니다. Branch에서 Suite를 실행하고 에러가 알려 주는 대로 고치십시오.
+
+## 시험해 볼 만한 새 기능
+
+**Test Runner의 Bun 지원.** 2차 자료에 따르면 `--bun` Flag로 활성화하며, Flag가 없으면 `bunx playwright test`는 여전히 Node에서 실행됩니다. 보고된 제약으로는 Watch 모드가 없고 `--only-changed`가 import를 따라가지 않는다는 점이 있습니다. 프로젝트 자체 CI는 Bun 1.4.3을 Linux에서만 Test합니다. 저희 평가는 "별도 Branch에서 시험" 수준입니다. Toolchain이 이미 Bun 중심이라면 Image에서 Runtime 하나를 줄일 수 있지만, 그렇지 않다면 전환할 이유는 크지 않습니다.
+
+**내장 failures Reporter.** 실패와 재시도 후 성공한 Test를 발생 시점에 출력하고 마지막에 요약을 보여 줍니다. 긴 CI에서는 30분 뒤가 아니라 3분 뒤에 실패를 볼 수 있다는 점이 유용하고, "재시도로 통과"가 보이므로 불안정한 Test를 일찍 발견하는 데도 도움이 됩니다. `playwright.config.ts`에 추가하기 전에 정확한 Reporter 이름을 Release Notes에서 확인하십시오.
+
+**배타적 Lock.** 다른 Test가 실행 중이지 않을 때만 Test를 실행하는 Lock이 내장되었습니다. 상태를 가진 Test를 Serial Project에 몰아넣던 기존 우회책보다 의도가 분명합니다. 다만 배타적 Test가 늘수록 실행이 직렬화되므로 절제해서 사용하십시오.
+
+**`PLAYWRIGHT_TRANSFORM_CACHE_DIR`.** Transpile된 Test 파일의 Cache 위치를 지정합니다. 공유 Build 머신에서 기본 Cache 위치가 사용자 간에 충돌할 때 유용합니다.
+
+**WebMCP 접근.** Python 문서에는 페이지가 실험적인 WebMCP Browser API로 등록한 Tool에 접근하는 `page.webmcp`와 `frame.webmcp`가 소개되어 있습니다. 에이전트용 페이지를 실험 중이라면 해당 Tool 등록을 Test할 수 있습니다. 아직 실험 단계이므로 이를 기반으로 Regression Suite를 구축하지는 않겠습니다.
+
+## 업그레이드 절차
+
+1. CI를 Node 22 이상으로 올립니다(독립된 PR).
+2. Branch에서 `@playwright/test`와 Docker Image Tag를 함께 올립니다.
+3. Suite를 한 번 실행해 실패를 수집합니다. 가장 먼저 Page Object Field 에러가 나타날 것입니다.
+4. Constructor 또는 getter 패턴으로 Page Object를 고칩니다. 이 Commit은 기계적인 변경으로 유지합니다.
+5. CI에서 Browser를 재설치하고, Playwright 버전을 Key로 쓰는 Cache를 갱신합니다.
+6. 그 다음에 새 Reporter와 배타적 Lock을 검토합니다.
+
+고객사 Suite에는 안전장치를 하나 더 둡니다. 모든 Page Object를 생성하고 각 Locator Property를 한 번씩 건드리는 Smoke Test입니다. 이런 종류의 에러를 가장 느린 Spec 도중에 처음 알게 되는 대신, 몇 초 안에 잡아낼 수 있습니다.
