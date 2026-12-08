@@ -1,0 +1,88 @@
+---
+title: "Playwright 1.65:Node 20 サポート終了、Page Object のフィールドが壊れる、Bun にも対応"
+description: "Playwright 1.65 は対応する Node.js のバージョンと、Page Object を壊しうるクラスフィールドの挙動を変更しました。更新前に直すべき点と、試す価値のある新機能を整理します。"
+date: "2026-12-09"
+status: "published"
+tags: ["テスト", "Playwright", "E2E", "CI/CD", "TypeScript"]
+thumbnail: ""
+author: "webhani"
+slug: "playwright-1-65-upgrade-node-20-dropped-page-object-fields-bun-2026-12-09"
+---
+
+Playwright 1.65 は、新機能よりも破壊的変更のほうが重要なリリースです。破壊的変更の数は、第三者の記事で10件とも11件とも書かれており一致していません。更新前に公式のリリースノートを確認してください。本記事では、一般的な TypeScript の E2E スイートに当たりやすいものと、試したい追加機能を取り上げます。
+
+内容は、確認できた範囲では公式リリースノートに、それ以外は二次情報に基づいています。後者には注記を付けています。
+
+## Node.js:22、24、26 のいずれかを選ぶ
+
+Playwright 1.65 は Node.js 20 でのテストをやめました。サポート対象は 22、24、26 です。Node 20 はしばらく動くかもしれませんが、「テストされていない」ことは「サポートされている」ことではなく、不具合が出ても修正されません。CI がまだ Node 20 に固定されているなら、Playwright の更新とは別に、先に変更してください。
+
+このリリースの Docker イメージのタグは `mcr.microsoft.com/playwright:v1.65.0-noble` で、Node.js 26 が入っていると報告されています。これまで通り、npm パッケージとイメージは同じバージョンに固定します。両者のずれは、CI で「browser not found」が出る原因として今も最も多いものです。
+
+## Page Object が壊れるケース
+
+最も踏みやすいのはクラスフィールドに関する変更です。クラスフィールドの初期化子の中で `this.page` を読む Page Object が、例外を投げるようになりました。テストファイルのトランスパイル時の `useDefineForClassFields` の扱いが変わったためです。
+
+以前は動き、いまは失敗するパターンです。
+
+```ts
+import type { Page, Locator } from "@playwright/test";
+
+export class LoginPage {
+  // コンストラクタ本体より先に this.page を読んでしまう
+  readonly submit = this.page.getByRole("button", { name: "Sign in" });
+
+  constructor(private readonly page: Page) {}
+}
+```
+
+Locator をコンストラクタ本体に移すか、getter にします。
+
+```ts
+export class LoginPage {
+  readonly submit: Locator;
+
+  constructor(private readonly page: Page) {
+    this.submit = page.getByRole("button", { name: "Sign in" });
+  }
+}
+```
+
+getter なら遅延評価になり、古い参照が残る心配もありません。
+
+```ts
+get submit() {
+  return this.page.getByRole("button", { name: "Sign in" });
+}
+```
+
+影響を受けるファイルは、`this.page` を参照するフィールド初期化子を検索すると見つかります。
+
+```bash
+grep -rnE "^\s+(readonly\s+)?\w+\s*=\s*this\.page" tests/
+```
+
+この正規表現は出発点であり、網羅は保証しません。ブランチでスイートを実行し、エラーに案内してもらってください。
+
+## 試す価値のある新機能
+
+**テストランナーの Bun 対応。** 二次情報によれば、有効にするには `--bun` フラグを付け、付けない場合の `bunx playwright test` は Node で動きます。報告されている制約として、watch モードがなく、`--only-changed` が import をたどりません。プロジェクト自身の CI は Bun 1.4.3 を Linux でのみテストしています。私たちの評価は「別ブランチで試す」程度です。ツールチェーンがすでに Bun 中心なら、イメージからランタイムを1つ減らせます。そうでなければ、切り替える理由は薄いでしょう。
+
+**組み込みの failures レポーター。** 失敗と、リトライで成功したテストを、発生した時点で出力し、最後にサマリーを出します。長い CI では、30分後ではなく3分後に失敗が見えることに価値があり、「リトライで通った」ものが見えるので不安定なテストの早期発見にもなります。`playwright.config.ts` に追加する前に、正確なレポーター名をリリースノートで確認してください。
+
+**排他ロック。** 他のテストが実行されていないときだけ実行するロックが組み込まれました。状態を持つテストをシリアルなプロジェクトに押し込む従来の回避策より、意図が明確です。ただし排他テストが増えるほど実行は直列化されるので、控えめに使います。
+
+**`PLAYWRIGHT_TRANSFORM_CACHE_DIR`。** トランスパイル済みテストファイルのキャッシュ先を指定できます。共有のビルドマシンで、既定のキャッシュ先がユーザー間で衝突するときに役立ちます。
+
+**WebMCP へのアクセス。** Python 版のドキュメントには、ページが実験的な WebMCP ブラウザ API で登録したツールに触れるための `page.webmcp` と `frame.webmcp` が載っています。エージェント向けのページを試しているなら、そのツール登録をテストできるようになります。実験的なので、まだこれを土台に回帰テストを組むことはしません。
+
+## アップグレードの手順
+
+1. CI を Node 22 以上にする(独立した PR)。
+2. ブランチで `@playwright/test` と Docker イメージのタグを同時に更新する。
+3. スイートを1回実行して失敗を集める。最初に出るのは Page Object のフィールドのエラーのはずです。
+4. コンストラクタまたは getter のパターンで Page Object を直す。このコミットは機械的な変更に留める。
+5. CI でブラウザを再インストールし、Playwright のバージョンをキーにしたキャッシュを更新する。
+6. そのうえで、新しいレポーターと排他ロックを検討する。
+
+クライアントのスイートでは、もう1つ安全策を入れることが多いです。すべての Page Object を生成して各 Locator プロパティに触れるスモークテストです。この種のエラーを、最も遅いスペックの途中で初めて知るのではなく、数秒で検出できます。

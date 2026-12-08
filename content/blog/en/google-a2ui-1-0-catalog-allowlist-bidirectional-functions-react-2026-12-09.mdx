@@ -1,0 +1,80 @@
+---
+title: "A2UI 1.0 for React Teams: Catalogs as an Allowlist and Bidirectional Function Calls"
+description: "Google's A2UI reached 1.0 with bidirectional function calls and a catalog model. What it changes for teams that want agents to return real UI, and how to keep the catalog a trust boundary."
+date: "2026-12-09"
+status: "published"
+tags: ["AI", "A2UI", "React", "Generative UI", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "google-a2ui-1-0-catalog-allowlist-bidirectional-functions-react-2026-12-09"
+---
+
+Most agent products still answer in text, even when the right answer is a form, a date picker or a chart. A2UI is an open protocol from Google that lets an agent describe an interface as data, while the host application renders it with its own components. Version 1.0 was announced in November 2026 as the first stable release. We covered the 0.9 line earlier; this post is about what 1.0 changes for a team that ships a React front end.
+
+Details here come from Google's launch post and the public specification at a2ui.org. Secondary coverage varies in dates and in what it claims about sandboxing, so we only rely on the spec for protocol behavior.
+
+## What the protocol actually is
+
+The agent never sends code. It sends a declarative description: which components, with which properties, bound to which data. The client maps component names to its own implementations. Renderers exist for React, Angular, Lit, Flutter and SwiftUI, and agent-side SDKs for Python, TypeScript and Dart.
+
+Two properties matter for production use:
+
+- **The format is data, not executable code.** There is nothing to `eval`.
+- **The client owns the catalog.** A catalog is the list of components and functions the client agrees to render or run. Anything outside it should be rejected.
+
+## What 1.0 adds
+
+The headline addition is bidirectional function calls. The specification defines typed messages for the renderer calling a function on the agent side, and for the agent calling a function on the renderer side, each with a response message. Calls are checked against catalog definitions at runtime, and a function name not registered in the renderer's local catalog is treated as an agent-side function.
+
+Why this matters: previously a widget that needed live data, say availability for a booking picker, had to round-trip through a full agent turn. With function calls, the UI can ask a narrow question and get a narrow answer without the model regenerating the screen. Latency drops, and so does the number of tokens you pay for.
+
+Catalogs can also mix components from several sources, with a catalog identifier settable on individual components and function calls. That helps when a design system and a third-party widget set need to coexist.
+
+Gemini supported 0.9.1 at launch, with 1.0 support described as in progress. If you target Gemini specifically, check that before designing around 1.0-only features. The React processor reportedly accepts older protocol versions too, which eases mixed setups.
+
+## Treat the catalog as a trust boundary
+
+The risk with generative UI is not that the agent writes malicious code. It is that the agent, steered by untrusted text in its context, asks for a component or function you did not mean to expose. A "SubmitPayment" component in the catalog is a capability, and prompt injection can try to invoke it.
+
+A sketch of how we would structure the React side. This is our own wrapper pattern, not an API from the A2UI packages:
+
+```tsx
+import type { ComponentType } from "react";
+
+type CatalogEntry = {
+  component: ComponentType<any>;
+  // Anything that mutates state requires explicit user confirmation.
+  requiresConfirmation: boolean;
+};
+
+const catalog: Record<string, CatalogEntry> = {
+  Card: { component: Card, requiresConfirmation: false },
+  DatePicker: { component: DatePicker, requiresConfirmation: false },
+  BookingSummary: { component: BookingSummary, requiresConfirmation: true },
+};
+
+export function resolve(name: string): CatalogEntry | null {
+  // Unknown names are dropped, never guessed or fuzzy-matched.
+  return Object.hasOwn(catalog, name) ? catalog[name] : null;
+}
+```
+
+Three rules we apply:
+
+1. **Allowlist by name, with `Object.hasOwn`.** A plain `catalog[name]` lookup on user-influenced input can hit `constructor` or `__proto__`.
+2. **Read-only components by default.** Components that write, pay or delete need a user action that originates in your UI, not in agent output.
+3. **Validate function arguments yourself.** Catalog definitions give you a schema for the call. Run it through a validator (we use zod) before executing anything that touches your backend.
+
+## Accessibility is still your job
+
+We found no dedicated accessibility mechanism in the spec beyond what individual components provide. If the agent assembles a layout from your components, the result is only as accessible as those components. Keep labels, focus order and error messaging inside the components, so that no combination the agent produces can break them. Test with a keyboard and a screen reader on generated screens, not only on hand-built ones.
+
+## Should you adopt it now?
+
+Our view, for client work:
+
+- **Good fit:** internal tools, support consoles and booking or intake flows, where the set of useful widgets is small and you control the design system.
+- **Poor fit today:** anything where one mistaken action is expensive and you cannot put a confirmation step in the UI.
+- **Cheap first step:** build a catalog of five to ten read-only components and let an agent render summaries and tables. Measure whether users prefer it to chat text before adding actions.
+
+The protocol is young, and the Gemini version gap shows ecosystems are still catching up. Pin the protocol version in your renderer configuration and write one integration test that feeds a message with an unknown component name, to confirm it is dropped rather than rendered.

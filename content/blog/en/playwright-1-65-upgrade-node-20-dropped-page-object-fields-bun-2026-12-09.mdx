@@ -1,0 +1,88 @@
+---
+title: "Playwright 1.65: Node 20 Dropped, Page-Object Fields Break, and Bun Comes Along"
+description: "Playwright 1.65 changes the supported Node.js versions and a class-field behavior that can break page objects. What to fix before bumping, and which new features are worth a trial."
+date: "2026-12-09"
+status: "published"
+tags: ["Testing", "Playwright", "E2E", "CI/CD", "TypeScript"]
+thumbnail: ""
+author: "webhani"
+slug: "playwright-1-65-upgrade-node-20-dropped-page-object-fields-bun-2026-12-09"
+---
+
+Playwright 1.65 is a release where the new features are less important than the breaking changes. Third-party write-ups disagree on whether there are 10 or 11 of them, so read the official release notes before upgrading. This post covers the ones most likely to hit a typical TypeScript end-to-end suite, and the additions we would try.
+
+Everything below comes from the official release notes where we could reach them and from secondary summaries otherwise. We flag the second kind.
+
+## Node.js: pick 22, 24 or 26
+
+Playwright 1.65 no longer tests on Node.js 20. The supported choices are 22, 24 and 26. Node 20 may keep working for a while, but untested is not supported, and a failure there will not get a fix. If your CI still pins Node 20, change it first and separately from the Playwright bump.
+
+The reported Docker image tag for this release is `mcr.microsoft.com/playwright:v1.65.0-noble`, which ships Node.js 26. Pin the Playwright npm package and the image to the same version, as before. A mismatch between them is still the most common cause of "browser not found" in CI.
+
+## The page-object breakage
+
+The change most likely to bite is a class-field one. Page objects that read `this.page` inside a class field initializer now throw. This follows a change in how Playwright handles `useDefineForClassFields` when transpiling test files.
+
+A pattern that used to work, and now fails:
+
+```ts
+import type { Page, Locator } from "@playwright/test";
+
+export class LoginPage {
+  // Field initializer reads this.page before the constructor body runs.
+  readonly submit = this.page.getByRole("button", { name: "Sign in" });
+
+  constructor(private readonly page: Page) {}
+}
+```
+
+Move the locator into the constructor body, or make it a getter:
+
+```ts
+export class LoginPage {
+  readonly submit: Locator;
+
+  constructor(private readonly page: Page) {
+    this.submit = page.getByRole("button", { name: "Sign in" });
+  }
+}
+```
+
+A getter has the advantage that it is evaluated lazily and cannot go stale:
+
+```ts
+get submit() {
+  return this.page.getByRole("button", { name: "Sign in" });
+}
+```
+
+To find affected files, search for field initializers that mention `this.page`:
+
+```bash
+grep -rnE "^\s+(readonly\s+)?\w+\s*=\s*this\.page" tests/
+```
+
+That regex is a starting point, not a guarantee. Run the suite on a branch and let the errors tell you.
+
+## New features worth a trial
+
+**Bun support for the test runner.** Per secondary coverage, you opt in with a `--bun` flag, and without it `bunx playwright test` still runs on Node. Reported limits include no watch mode and `--only-changed` not following imports. The project's own CI tests Bun 1.4.3 on Linux only. For us this is a "try on a side branch" item: if your toolchain is already Bun-based, it removes a runtime from the image. If not, there is little reason to switch.
+
+**A built-in failures reporter.** It prints failures and successful retries as they happen, then a summary. On long CI runs, seeing a failure at minute three instead of minute thirty is useful, and "passed on retry" visibility helps you spot flaky tests early. Check the release notes for the exact reporter name before adding it to `playwright.config.ts`.
+
+**An exclusive lock.** A built-in lock runs a test only when no other test is executing. This is a more honest tool than the usual workaround of putting stateful tests in a serial project. Use it sparingly: every exclusive test serializes the run.
+
+**`PLAYWRIGHT_TRANSFORM_CACHE_DIR`.** Sets where transpiled test files are cached. Useful on shared build machines, where a default cache location can collide between users.
+
+**WebMCP access.** Python docs describe `page.webmcp` and `frame.webmcp` for reaching tools that a page registers through the experimental WebMCP browser API. If you are experimenting with agent-facing pages, this makes those tool registrations testable. It is experimental, so we would not build a regression suite on it yet.
+
+## Upgrade plan
+
+1. Move CI to Node 22 or later, in its own PR.
+2. Bump `@playwright/test` and the Docker image tag together on a branch.
+3. Run the suite once and collect failures. Expect page-object field errors first.
+4. Fix page objects with the constructor or getter pattern. Keep that commit mechanical.
+5. Reinstall browsers in CI and refresh any cache keyed on the Playwright version.
+6. Only then consider the new reporter and the exclusive lock.
+
+For client suites, we usually add one more safeguard: a smoke test that constructs every page object and touches each locator property. It catches this class of error in seconds instead of letting it surface mid-run in the slowest spec.
