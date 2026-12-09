@@ -1,0 +1,88 @@
+---
+title: "AI Labs Flag Cryptography Weaknesses: What the Claude Policy Change Means for Your Team"
+description: "Anthropic and OpenAI disclosed weaknesses in widely used cryptography and Anthropic tightened its usage policy. What is known, what is not, and the one engineering change worth making now."
+date: "2026-12-10"
+status: "published"
+tags: ["AI", "Claude", "Security", "Cryptography", "Engineering Practice"]
+thumbnail: ""
+author: "webhani"
+slug: "ai-labs-cryptography-disclosure-claude-usage-policy-crypto-agility-2026-12-10"
+---
+
+On December 5, Anthropic and OpenAI published a joint statement saying that researchers at each company, working separately while testing unreleased models, found weaknesses in some of the cryptography that protects internet traffic. Three days later Anthropic updated its usage policy to prohibit using Claude to develop new attacks on widely used cryptography. Both items matter to anyone who ships software, and also to anyone who uses an AI assistant for security work.
+
+This post separates what is actually public from what is speculation, then covers the one change that pays off whatever the details turn out to be.
+
+## What is public, and what is not
+
+From the joint statement and the press coverage of it:
+
+- The companies say the weaknesses are in the underlying mathematics and have always existed. They were not introduced by a software bug.
+- They reported the findings to the US government and say the findings are not an immediate threat to the public.
+- They say the findings do not affect NIST's post-quantum standards.
+- They are not publishing the methods, the affected algorithms, or the discovery timelines.
+- Both companies are moving migration of their own systems to the first half of 2027, with critical systems earlier.
+
+Some outlets also report, citing the New York Times, that the NSA asked the labs to suspend related research. The NSA has not confirmed this in the coverage we found, so treat it as unverified.
+
+The important gap: nobody outside the labs can say which primitives are affected. Any blog post, including this one, that tells you "RSA is broken" or "AES is fine" is guessing.
+
+## The policy change
+
+Anthropic's December 8 update bars use of Claude to develop new methods of breaking cryptography. As reported, it applies across the current model lineup, and Anthropic estimated it would affect well under one percent of sessions (the figure quoted for Opus was less than 0.006%).
+
+For most application teams, nothing changes. If you use Claude Code to review a login flow, write a JWT verification test, or audit how you store secrets, that is ordinary defensive engineering. The restriction targets research aimed at defeating cryptographic primitives, not the use of cryptography.
+
+Two practical notes:
+
+1. If you run a security team that does cryptanalysis or protocol research, read the policy text itself and ask about the exception process before building a workflow on it. Do not rely on a summary.
+2. If an assistant refuses a request that is plainly ordinary (for example, reviewing which cipher suites a server offers), rephrase around the defensive goal. A refusal there is a classifier edge case, not your problem to solve with workarounds.
+
+## Why we think the right response is boring
+
+When a discovery is announced but not detailed, the temptation is to wait for details. We would not. The useful question is not "which algorithm fell?" but "how hard is it for us to swap an algorithm?" That property is called crypto-agility, and it is cheap to build before an incident and expensive after.
+
+The most common failure we see in client codebases is that the algorithm is implied by the code path rather than recorded with the data. A column of hashes or an encrypted blob has no label, so migrating means a flag day.
+
+A minimal fix is a versioned envelope that records the algorithm alongside the value:
+
+```ts
+type Envelope = {
+  v: number;        // scheme version
+  alg: string;      // e.g. "aes-256-gcm"
+  kid: string;      // key identifier, so keys rotate independently
+  iv: string;       // base64
+  ct: string;       // base64 ciphertext + tag
+};
+
+const CURRENT = { v: 2, alg: "aes-256-gcm" } as const;
+
+export function decrypt(env: Envelope, keys: Record<string, Buffer>): Buffer {
+  switch (`${env.v}:${env.alg}`) {
+    case "1:aes-256-cbc-hmac":
+      return decryptLegacy(env, keys[env.kid]);
+    case "2:aes-256-gcm":
+      return decryptGcm(env, keys[env.kid]);
+    default:
+      throw new Error(`unsupported scheme ${env.v}:${env.alg}`);
+  }
+}
+```
+
+The point is not these specific algorithms. It is that reads dispatch on a stored label, writes always use `CURRENT`, and a background job can re-encrypt old rows when `CURRENT` changes. Do the same for password hashes (store the parameters with the hash) and for signed tokens (pin accepted `alg` values server-side and never trust the header alone).
+
+## A short checklist
+
+- Grep for hard-coded algorithm names and key sizes; list every place one appears.
+- Confirm every stored ciphertext, hash, and signature records its scheme and key ID.
+- Make sure TLS terminates on a library you can update quickly (the platform's OpenSSL, a managed load balancer), not a vendored copy.
+- Put rotation of long-lived keys on a calendar, not on an incident.
+- Decide in advance who can approve an emergency algorithm change.
+
+## Our view
+
+The announcement is a signal about the pace of AI-driven security research, not a reason to panic about any specific system. Both labs say there is no immediate threat, and until details emerge that is the best available information. What we recommend to clients is to treat this as the push to do the agility work that was already overdue. If the weaknesses turn out to be narrow, you have lost a few engineering days. If they turn out to be broad, you are the team that migrates in weeks instead of quarters.
+
+We will update this post if the labs publish more detail.
+
+Sources: the Anthropic and OpenAI joint statement on cryptography (December 5, 2026) and press coverage from TechCrunch and BleepingComputer.

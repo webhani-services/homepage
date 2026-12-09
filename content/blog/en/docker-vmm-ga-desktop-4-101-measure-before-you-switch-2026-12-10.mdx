@@ -1,0 +1,79 @@
+---
+title: "Docker VMM Is GA in Docker Desktop 4.101: Measure Before You Switch"
+description: "Docker's own hypervisor backend reached general availability on December 1. Vendor speedups depend heavily on where your files live, so here is a small benchmark to run on your own project first."
+date: "2026-12-10"
+status: "published"
+tags: ["Docker", "DevOps", "Developer Tooling", "Performance", "Local Development"]
+thumbnail: ""
+author: "webhani"
+slug: "docker-vmm-ga-desktop-4-101-measure-before-you-switch-2026-12-10"
+---
+
+Docker announced general availability of Docker VMM on December 1, shipped in Docker Desktop 4.101. VMM is Docker's own virtual machine monitor, which runs the Linux VM behind Docker Desktop. It first appeared as a public beta in 4.86. According to Docker's announcement and the coverage around it, it is available on macOS with Apple silicon, Windows on x86, and Linux (Linux needs Docker Desktop 4.98 or later and KVM access).
+
+The headline claims are that common tasks run about twice as fast and that memory is returned to the host after containers finish. One outlet reports a 19.5x speedup over WSL 2 for some Windows workloads, while Docker itself notes that WSL 2 is faster when project files live inside the Linux filesystem. Numbers like these depend on the workload, and the gap between "some workloads" and "your workload" is where teams get surprised.
+
+## What changes on update
+
+Per the reporting, updating does not switch you. Existing users keep their current backend, and VMM is expected to become the default for new installs gradually. You opt in from Settings. That makes this an easy change to trial and an easy one to undo, which is the right profile for a developer-tool change.
+
+## Why file location decides the result
+
+Most local web development on Docker Desktop mounts the source tree into a container with a bind mount, and the cost of that path is different from the cost of CPU work inside the VM. Three workloads behave very differently:
+
+- **CPU-bound work in the container** (compiling, running tests on code already in the image) mostly measures the VM's CPU scheduling.
+- **Bind-mounted file I/O** (a Next.js dev server watching thousands of files, `npm install` into a mounted `node_modules`) mostly measures the file-sharing layer.
+- **Idle memory footprint** measures whether the VM gives memory back.
+
+A benchmark that only tests one of these can mislead you in either direction. So test the three you actually do.
+
+## A small benchmark you can run today
+
+This compares the same project under each backend. It uses only standard Docker commands and the shell's `time`; run it once per backend after switching in Settings and restarting Docker Desktop.
+
+```bash
+#!/usr/bin/env bash
+# bench.sh - run from the project root. Results are comparisons on YOUR machine.
+set -euo pipefail
+
+IMAGE=node:22
+RUNS=3
+
+echo "== CPU-bound: hash loop inside container (no bind mount) =="
+for i in $(seq $RUNS); do
+  /usr/bin/time -p docker run --rm $IMAGE \
+    node -e 'let h=0;for(let i=0;i<3e8;i++){h=(h*31+i)|0};console.log(h)' \
+    2>&1 | grep real
+done
+
+echo "== Bind-mount I/O: install dependencies from a mounted source tree =="
+for i in $(seq $RUNS); do
+  rm -rf ./.bench-tmp && mkdir ./.bench-tmp && cp package.json package-lock.json ./.bench-tmp/
+  /usr/bin/time -p docker run --rm -v "$PWD/.bench-tmp:/work" -w /work $IMAGE \
+    npm ci --silent 2>&1 | grep real
+done
+rm -rf ./.bench-tmp
+
+echo "== Idle memory: VM footprint after workload =="
+docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}' || true
+echo "Now check Docker Desktop's resource view or Activity Monitor / Task Manager."
+```
+
+Run the full script three times per backend, discard the first run (cold caches), and compare medians. For the memory test, note the VM process's resident memory five minutes after the script ends, then again after stopping all containers. That last number is what the "memory returned to the host" claim is about.
+
+Also time the thing you actually wait on: your own `docker compose up` to first successful page load, and a hot-reload cycle after editing one component. Those are the numbers a developer feels.
+
+## Compatibility checks before rolling out to a team
+
+- **Images and architecture.** Apple silicon users running `linux/amd64` images through emulation should confirm those images still run, since emulation behavior is exactly the kind of thing that changes between backends.
+- **Volume and networking assumptions.** If a compose file relies on specific host-gateway or file-watching behavior, run the full stack once and check logs, not just that containers start.
+- **Security tooling.** Endpoint software and corporate virtualization policies sometimes interact with hypervisor-level changes. Check with whoever manages developer machines before announcing a switch.
+- **Windows with WSL 2.** If your source lives in the WSL filesystem, Docker's own note suggests WSL 2 may already be the faster choice. Measure rather than assume either way.
+
+## Our recommendation
+
+Treat this as an opt-in trial with a one-day timebox. Pick two or three developers with different machines, run the script above under each backend, and record the results in the repository's docs. If a clear win shows up on the workloads you care about, move the team over. If the results are a wash, stay where you are; nothing here is urgent.
+
+One practical point for projects that keep `node_modules` in an anonymous Docker volume, as we do: that pattern already sidesteps the slowest bind-mount case, so expect smaller gains than the headline numbers suggest. That is a reason to measure, not a reason to skip the update.
+
+Sources: Docker's "Announcing Docker VMM GA" post and press coverage from TechBytes, SecurityOnline, and Impress Watch (December 2026).

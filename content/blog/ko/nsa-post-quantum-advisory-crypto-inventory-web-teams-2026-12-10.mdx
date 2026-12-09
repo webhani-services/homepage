@@ -1,0 +1,91 @@
+---
+title: "NSA의 Post-Quantum 권고 이후: Web 팀을 위한 암호 Inventory 작성법"
+description: "NSA가 국가안보 시스템 운영자에게 Post-Quantum 암호 전환을 서두르라고 권고했습니다. 대부분의 Web 팀은 대상이 아니지만 첫 단계는 같습니다. 실제로 어떤 암호를 쓰고 있는지부터 파악하는 것입니다."
+date: "2026-12-10"
+status: "published"
+tags: ["Security", "Post-Quantum", "TLS", "OpenSSL", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "nsa-post-quantum-advisory-crypto-inventory-web-teams-2026-12-10"
+---
+
+12월 2일 NSA는 "Immediate Actions to Push Toward Post-Quantum"이라는 제목의 권고문을 발표했습니다. 대상은 미국 국가안보 시스템(NSS)의 소유자, 운영자, 벤더입니다. 우선 조치 6가지가 나열되어 있으며, 첫 번째가 암호 Inventory 작성이고 마지막이 업그레이드할 수 없는 시스템의 격리입니다. 권고의 배경으로 AI 연구소들이 최근 공개한 일부 암호의 약점도 언급합니다.
+
+이 권고는 새로운 기한을 정하지 않았습니다. 기존 CNSA 2.0 이정표, 즉 2027년 1월 1일부터 국가안보 관련 신규 조달에는 양자 내성 알고리즘을 사용해야 한다는 내용을 다시 확인하는 것입니다. 다른 보도에 따르면 올해 초 대통령령으로 정부 전체의 전환 목표가 2035년에서 2030년으로 앞당겨졌습니다. 정확한 문구는 NSA 발표문에서 확인하십시오. 2차 매체들 사이에서는 날짜 표기도 조금씩 다릅니다.
+
+대부분의 Web, SaaS 팀은 국가안보 벤더가 아닙니다. 그래도 첫 번째 조치는 모두에게 유용하며, 가장 자주 생략되는 단계이기도 합니다. 목록으로 만들지 않은 것은 마이그레이션할 수 없습니다.
+
+## Inventory가 답해야 할 질문
+
+범위는 좁게 잡으십시오. 시스템마다 다음을 기록합니다.
+
+1. **전송 중:** 어떤 TLS 버전, Cipher Suite, 키 교환 Group이 협상되는지. Client에서 CDN, CDN에서 Origin, Service에서 Database, Service에서 외부 API까지 모든 구간을 확인합니다.
+2. **저장 시:** 저장 데이터를 보호하는 알고리즘과 키 길이, 키가 보관된 위치.
+3. **서명:** JWT 서명 알고리즘, Code Signing, Webhook 서명, 인증서 키 유형.
+4. **의존성:** 암호 처리를 담당하는 Library(OS 기본 OpenSSL, 언어 Runtime, 번들된 사본)와 이를 얼마나 빨리 업데이트할 수 있는지.
+
+Spreadsheet로 충분합니다. 각 행에 담당자 이름이 들어가는 것이 목표입니다.
+
+## 1단계: 서버가 실제로 협상하는 내용 확인
+
+바깥에서 시작합니다. Client에게 보이는 내용이 실제로 중요한 것입니다.
+
+```bash
+# 엔드포인트가 협상하는 TLS 버전과 Cipher는?
+openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/dev/null \
+  | grep -E "Protocol|Cipher|Server Temp Key|Peer signing"
+
+# Hybrid Post-Quantum 키 교환을 받아들이는지?
+# (로컬 OpenSSL이 3.5 이상이어야 합니다)
+openssl s_client -connect example.com:443 -servername example.com \
+  -groups X25519MLKEM768 </dev/null 2>&1 | grep -E "Negotiated|Server Temp Key"
+```
+
+두 번째 명령에서 Hybrid Group이 협상된다면, 그 구간의 키 교환은 "지금 수집해 두고 나중에 해독"하는 공격에 대한 내성을 이미 갖춘 것입니다. X25519로 Fallback되더라도 실패가 아니라 남은 작업량을 알려 주는 정보입니다.
+
+Hybrid 키 교환(기존 Group과 ML-KEM의 조합)은 인증서를 바꾸지 않고도 기록된 통신을 보호할 수 있어 현실적인 첫걸음입니다. 인증서와 서명의 마이그레이션은 별개이며 더 나중의 과제입니다.
+
+## 2단계: 코드와 설정에 박힌 알고리즘 찾기
+
+```bash
+# 대략적인 1차 조사: 소스와 설정에 있는 알고리즘 이름
+rg -n -i --glob '!node_modules' --glob '!*.lock' \
+  -e 'rsa[-_ ]?(1024|2048|3072|4096)' \
+  -e 'secp256r1|prime256v1|P-256|P-384' \
+  -e 'RS256|RS384|RS512|ES256|ES384|PS256' \
+  -e 'sha1|md5|aes-128|des-ede' \
+  -e 'ssl_ciphers|ssl_ecdh_curve|MinProtocol|ssl_protocols' .
+```
+
+Noise가 많이 나옵니다. 출력은 판정이 아니라 출발점이 되는 목록입니다. 검색된 항목을 세 가지 질문으로 분류하십시오. 네트워크 경로 위에 있는가, 장기 보존 데이터를 보호하는가, 데이터 마이그레이션 없이 변경할 수 있는가.
+
+양자 관련 우려가 가장 큰 영역은 장기 기밀성입니다. 10년간 비밀이어야 하는 데이터가 지금 이 순간 수집되고 있을 수 있기 때문입니다. Session Cookie는 우선순위가 낮고, 의료 기록, 계약서, 보관된 Backup은 높습니다.
+
+## 3단계: TLS 종단을 "우연"이 아닌 "결정"으로 만들기
+
+TLS Library를 직접 관리한다면 Hybrid Group 활성화는 대개 설정 한 줄입니다. 예를 들어 OpenSSL 3.5 이상으로 빌드한 nginx라면 다음과 같습니다.
+
+```nginx
+ssl_protocols TLSv1.3;
+ssl_ecdh_curve X25519MLKEM768:X25519:secp256r1;
+```
+
+순서가 중요합니다. 선호하는 Hybrid를 앞에 두고 기존 Group을 뒤에 두면 오래된 Client도 계속 접속할 수 있습니다. 운영에 적용하기 전에 Staging에서 먼저 테스트하고 Handshake 크기도 살펴보십시오. Hybrid 키 공유는 크기가 커서, 큰 ClientHello를 제대로 처리하지 못하는 Middlebox가 장애의 전형적인 원인입니다.
+
+TLS가 Managed Load Balancer나 CDN에서 종단된다면, 제공자 문서에서 지원되는 Group과 Policy 이름을 확인하고 기본값을 그대로 받아들이지 말고 의도적으로 Policy를 고정하는 것이 할 일입니다.
+
+## 4단계: 결과 분류
+
+Inventory 결과는 세 가지 Bucket으로 나눕니다.
+
+- **지금 처리:** 위험이 낮은 설정 변경. Hybrid Group 활성화, 필요 없다면 TLS 1.2 비활성화, SHA-1과 MD5 사용 제거.
+- **계획 수립:** 데이터 마이그레이션이 필요한 항목(저장 데이터 재암호화, 서명 알고리즘 변경 등). 방식과 키 ID를 값과 함께 저장하는 Crypto-agility 패턴이 도움이 되며 마이그레이션을 점진적으로 진행할 수 있습니다.
+- **지켜보기:** 벤더나 표준이 아직 준비되지 않은 항목. 인증서 체인, 브라우저의 Post-Quantum 서명 지원 등입니다.
+
+## 하지 않을 일
+
+헤드라인만 보고 정상 동작하는 암호를 걷어내지는 않습니다. AI 연구소들은 발견이 즉각적인 위협이 아니며 NIST의 Post-Quantum 표준에도 영향이 없다고 밝혔습니다. NSA 권고 자체도 특정 커뮤니티를 대상으로 합니다. 균형 잡힌 대응은 Inventory 작성, 위험이 낮은 설정 변경 몇 가지, 그리고 본격적인 작업이 필요한 마이그레이션의 일정 등록입니다.
+
+일반적인 Product라면 Inventory는 며칠이면 끝납니다. 또한 아무도 모르게 아직 TLS 1.0으로 통신하는 사내 Service를 남보다 먼저 찾아내는 가장 저렴한 방법이기도 합니다.
+
+참고: NSA 권고문 "Immediate Actions to Push Toward Post-Quantum"(2026년 12월 2일). CyberScoop, CSO Online, Quantum Computing Report의 요약 참조.
