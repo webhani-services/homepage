@@ -1,0 +1,79 @@
+---
+title: "Docker Desktop 4.101에서 Docker VMM가 GA: 전환하기 전에 직접 측정하십시오"
+description: "Docker의 자체 Hypervisor Backend가 12월 1일 정식 출시되었습니다. 벤더가 제시한 속도 향상 수치는 파일 위치에 따라 크게 달라집니다. 내 프로젝트에서 먼저 돌려 볼 작은 Benchmark를 소개합니다."
+date: "2026-12-10"
+status: "published"
+tags: ["Docker", "DevOps", "Developer Tooling", "Performance", "Local Development"]
+thumbnail: ""
+author: "webhani"
+slug: "docker-vmm-ga-desktop-4-101-measure-before-you-switch-2026-12-10"
+---
+
+Docker는 12월 1일 Docker VMM의 정식 출시(GA)를 발표했으며 Docker Desktop 4.101에 포함되었습니다. VMM은 Docker가 자체 개발한 Virtual Machine Monitor로, Docker Desktop 뒤에서 동작하는 Linux VM을 담당합니다. Public Beta는 4.86에서 시작되었습니다. Docker의 발표와 관련 보도에 따르면 지원 대상은 Apple silicon의 macOS, x86 Windows, Linux입니다(Linux는 4.98 이상과 KVM 접근 권한이 필요합니다).
+
+내세우는 주요 주장은 일반적인 작업이 약 2배 빨라지고, Container가 끝난 뒤 메모리가 Host로 반환된다는 것입니다. 한 매체는 Windows의 일부 Workload에서 WSL 2 대비 19.5배 빨라졌다고 보도했지만, Docker 자신도 프로젝트 파일이 Linux 파일 시스템 안에 있을 때는 WSL 2가 더 빠르다고 밝히고 있습니다. 이런 수치는 Workload에 좌우되며, "일부 Workload"와 "우리 Workload" 사이의 차이가 팀이 놀라는 지점입니다.
+
+## 업데이트하면 무엇이 바뀌는가
+
+보도에 따르면 업데이트한다고 자동으로 전환되지는 않습니다. 기존 사용자는 현재 Backend를 유지하고, VMM은 신규 설치에서 점진적으로 기본값이 될 전망입니다. 전환은 Settings에서 직접 합니다. 시험해 보기 쉽고 되돌리기도 쉬워서 개발 Tool 변경으로는 좋은 조건입니다.
+
+## 파일 위치가 결과를 좌우하는 이유
+
+Docker Desktop에서 이루어지는 로컬 Web 개발은 대부분 Source Tree를 Bind Mount로 Container에 연결합니다. 이 경로의 비용은 VM 내부 CPU 연산의 비용과 별개입니다. 세 가지 Workload는 동작이 크게 다릅니다.
+
+- **Container 안의 CPU 집약 작업**(컴파일, 이미지 안의 코드에 대한 Test 실행)은 주로 VM의 CPU Scheduling을 측정합니다.
+- **Bind Mount 위의 파일 I/O**(수천 개 파일을 감시하는 Next.js 개발 Server, 마운트된 `node_modules`에 대한 `npm install`)는 주로 파일 공유 계층을 측정합니다.
+- **유휴 시 메모리 사용량**은 VM이 메모리를 돌려주는지를 측정합니다.
+
+이 중 하나만 재는 Benchmark는 어느 쪽으로든 오해를 낳을 수 있습니다. 실제로 하는 작업 세 가지를 모두 측정하십시오.
+
+## 오늘 바로 돌려 볼 수 있는 작은 Benchmark
+
+동일한 프로젝트를 Backend별로 비교합니다. 표준 Docker 명령과 Shell의 `time`만 사용합니다. Settings에서 전환하고 Docker Desktop을 재시작한 뒤, Backend마다 한 번씩 실행하십시오.
+
+```bash
+#!/usr/bin/env bash
+# bench.sh - 프로젝트 루트에서 실행합니다. 결과는 "내 머신에서의 비교"입니다.
+set -euo pipefail
+
+IMAGE=node:22
+RUNS=3
+
+echo "== CPU 집약: Container 안에서 Hash 연산 (Bind Mount 없음) =="
+for i in $(seq $RUNS); do
+  /usr/bin/time -p docker run --rm $IMAGE \
+    node -e 'let h=0;for(let i=0;i<3e8;i++){h=(h*31+i)|0};console.log(h)' \
+    2>&1 | grep real
+done
+
+echo "== Bind Mount I/O: 마운트한 Source Tree에서 의존성 설치 =="
+for i in $(seq $RUNS); do
+  rm -rf ./.bench-tmp && mkdir ./.bench-tmp && cp package.json package-lock.json ./.bench-tmp/
+  /usr/bin/time -p docker run --rm -v "$PWD/.bench-tmp:/work" -w /work $IMAGE \
+    npm ci --silent 2>&1 | grep real
+done
+rm -rf ./.bench-tmp
+
+echo "== 유휴 메모리: Workload 이후 VM 사용량 =="
+docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}' || true
+echo "Docker Desktop의 리소스 화면, 또는 Activity Monitor / 작업 관리자도 확인하십시오."
+```
+
+Backend마다 스크립트를 세 번씩 실행하고, 첫 번째(Cache가 차가운 상태)는 버린 뒤 중앙값으로 비교합니다. 메모리 확인에서는 스크립트가 끝나고 5분 뒤의 VM 프로세스 상주 메모리와, 모든 Container를 중지한 뒤의 값을 기록하십시오. 후자가 "메모리가 Host로 반환된다"는 주장에 해당하는 숫자입니다.
+
+실제로 기다리는 시간도 함께 재십시오. 자기 팀의 `docker compose up`부터 첫 페이지가 뜰 때까지, 그리고 Component 하나를 수정한 뒤의 Hot Reload입니다. 개발자가 체감하는 것은 이 숫자들입니다.
+
+## 팀에 배포하기 전 호환성 점검
+
+- **Image와 Architecture:** Apple silicon에서 `linux/amd64` Image를 에뮬레이션으로 실행한다면 그 Image가 계속 동작하는지 확인하십시오. 에뮬레이션 동작은 Backend 사이에 바뀌기 쉬운 부분입니다.
+- **Volume과 Network 전제:** compose 파일이 특정 host-gateway나 파일 감시 동작에 의존한다면, Container가 뜨는지만 보지 말고 전체 Stack을 한 번 실행해 Log를 확인하십시오.
+- **보안 Tool:** Endpoint 제품이나 사내 가상화 정책이 Hypervisor 수준의 변경과 충돌하는 경우가 있습니다. 전환을 공지하기 전에 개발 단말 관리 담당자에게 확인하십시오.
+- **WSL 2를 쓰는 Windows:** Source가 WSL 파일 시스템에 있다면 Docker의 설명처럼 WSL 2가 이미 더 빠를 수 있습니다. 어느 쪽이든 짐작이 아니라 측정으로 판단하십시오.
+
+## webhani의 권장 사항
+
+하루로 기한을 정한 선택적(Opt-in) 시험으로 다루십시오. 환경이 다른 개발자 두세 명을 골라 위 스크립트를 Backend별로 실행하고 결과를 Repository 문서에 기록합니다. 중요하게 여기는 Workload에서 뚜렷한 차이가 나면 팀을 옮기고, 차이가 없다면 지금 그대로 두어도 됩니다. 서두를 이유는 없습니다.
+
+실무적인 참고 사항입니다. 저희처럼 `node_modules`를 Docker의 Anonymous Volume에 두는 프로젝트는 가장 느린 Bind Mount 사례를 이미 피하고 있습니다. 그러므로 헤드라인 수치보다 개선 폭이 작을 것으로 예상하십시오. 이는 "측정해야 할 이유"이지 "업데이트를 건너뛸 이유"가 아닙니다.
+
+참고: Docker의 "Announcing Docker VMM GA" 글, TechBytes, SecurityOnline, Impress Watch 보도(2026년 12월).
