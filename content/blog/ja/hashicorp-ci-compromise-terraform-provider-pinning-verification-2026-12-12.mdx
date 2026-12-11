@@ -1,0 +1,107 @@
+---
+title: "HashiCorpのCI侵害を受けて:Terraformはピン留め・検証し、自動アップグレードをやめる"
+description: "HashiCorpが12月初旬にCIシステムへの不正アクセスを公表しました。現時点で分かっていること、署名鍵が盗まれた場合に利用者側で何が言えなくなるのか、Terraformパイプラインの具体的な強化項目をまとめます。"
+date: "2026-12-12"
+status: "published"
+tags: ["Terraform", "Supply Chain Security", "DevOps", "CI/CD", "Infrastructure as Code"]
+thumbnail: ""
+author: "webhani"
+slug: "hashicorp-ci-compromise-terraform-provider-pinning-verification-2026-12-12"
+---
+
+HashiCorpは12月5日にCIシステムでの不審なアクティビティを認識したと公表しました。[Aikidoの報道](https://aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk)によると、攻撃者は2つのbotアカウントを悪用し、リリース署名に関わる情報、コード署名サービスの認証情報、Artifactoryトークン、Terraform Registryの同期トークンなどを取得したとされています。不正アクセスが見つかったことでHCP Terraformは一時オフラインになりました。私たちが確認できた最新の情報では、12月4日から8日の間に署名鍵が持ち出された、あるいは悪意あるリリースへの署名に使われたという証拠は、調査では見つかっていないとHashiCorpは説明しています。
+
+状況は流動的です。ベンダーの説明と二次情報([Semgrep](https://semgrep.dev/blog/2026/hashicorp-stolen-signing-keys/)、[SecNews](https://www.secnews.gr/en/756703/hashicorp-kleidia-ypografis-terraform-vault/))では強調点が異なり、私たちも一次のアドバイザリ原文は確認できていません。以下は、調査の結末にかかわらず、Terraformを多用するパイプラインで実施しておきたい内容です。
+
+## 署名鍵の事故が厄介な理由
+
+多くのチームは、署名やチェックサムでダウンロードを検証しています。この検証が答えるのは「鍵の持ち主が公開したものか」であって、「署名した時点でパイプラインが無傷だったか」ではありません。鍵が盗まれていれば、攻撃者は検証を通る成果物を作れます。盗まれた疑いがある段階でベンダーが鍵をローテーションすると、旧鍵がその間に何へ署名したかは利用者から見えなくなります。Semgrepの記事は、CI攻撃の後には下流での検証に限界があることをうまく指摘しています。
+
+つまり検証は必要ですが十分ではありません。実践的な防御は、新しいバイナリをパイプラインが「いつ」信頼するかを制限する方向になります。
+
+## 1. Terraform本体の自動アップグレードをやめる
+
+「latest」を取得している箇所を探します。`apt install terraform`で作るCIイメージ、バージョン未指定のsetupアクション、`latest`指定の`tfenv`などです。
+
+```yaml
+# GitHub Actions:バージョンを明示的に固定する
+- uses: hashicorp/setup-terraform@v3
+  with:
+    terraform_version: "1.14.3"   # 例。検証済みのバージョンを指定する
+    terraform_wrapper: false
+```
+
+アクション自体もコミットSHAで固定しておくと、タグが付け替えられても実行内容が変わりません。
+
+```yaml
+- uses: hashicorp/setup-terraform@<full-commit-sha>  # v3.x.y
+```
+
+コンテナ型のCIでは、タグではなくダイジェストでイメージを参照し、検証済みのバイナリを社内のレジストリやアーティファクトストアにミラーします。
+
+## 2. プロバイダを固定し、ロックファイルをコミットする
+
+プロバイダは別のバイナリで、それぞれチェックサムがあります。`.terraform.lock.hcl`は選択したバージョンのハッシュを記録します。これをコミットし、差分が出たらCIを失敗させます。
+
+```hcl
+terraform {
+  required_version = "~> 1.14.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "= 6.20.0"  # 完全固定。更新は意図的に行う
+    }
+  }
+}
+```
+
+チームとCIが使うすべてのプラットフォーム分のハッシュを生成しておくと、チェックサム不足を解消するために`terraform init -upgrade`を実行する必要がなくなります。
+
+```bash
+terraform providers lock \
+  -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
+```
+
+CIでは`terraform init -lockfile=readonly`を使います。このフラグを付けるとTerraformがロックファイルを変更しないので、想定外のプロバイダバージョンは黙って受け入れられず、ジョブが失敗します。
+
+## 3. 自分たちで管理するプロバイダミラーを使う
+
+Terraformはtfrc設定でファイルシステムミラーやネットワークミラーを使えます。レビュー後に定期的に更新するミラーをCIの参照先にすると、公開レジストリがクリティカルパスから外れます。
+
+```hcl
+# ~/.terraformrc または TF_CLI_CONFIG_FILE
+provider_installation {
+  network_mirror {
+    url = "https://terraform-mirror.internal.example/providers/"
+  }
+}
+```
+
+障害時にも役立ちます。HCP Terraformやレジストリが使えなくても、ミラーがあればplanを実行できます。
+
+## 4. 認証情報の影響範囲を分ける
+
+今回の件は、CIシステムがどれだけの権限を握っているかを思い出させます。自社のTerraformパイプラインでも同じパターンがないか確認します。
+
+- **CIシークレットに入れた長期のクラウドキー**: OIDCフェデレーション(GitHub ActionsからAWS IAMロールなど)に置き換え、盗まれたジョブトークンがすぐ失効するようにします。
+- **planとapplyで同じロール**: `plan`は読み取り専用ロール、`apply`は保護ブランチや承認必須のEnvironmentからのみ実行できる別ロールにします。
+- **stateへのアクセス**: stateを読めれば中のシークレットも読めることが多いです。バックエンドのバケットポリシーを絞り、アクセスログを有効にします。
+
+## 5. HCP Terraformを使っている場合
+
+ステータスページと組織の監査ログを確認します。ベンダーが推奨するなら、APIトークンとVCS連携トークンをローテーションし、auto-applyが有効なワークスペースも見直します。auto-applyが有効な環境では、実行環境が侵害されると、そのままインフラの変更につながります。
+
+## 今週やること
+
+1. リポジトリとCIイメージで、固定されていないTerraformやプロバイダのインストールを検索する。
+2. 複数プラットフォームのハッシュ付きでロックファイルをコミットし、CIを`-lockfile=readonly`にする。
+3. 当面、Terraformのアップグレードは手動のレビュー付きPRにする。ベンダー自身も、調査中は手動アップグレードを推奨しています。
+4. `apply`を実行できるCI認証情報を洗い出し、有効期間を短くする。
+5. HashiCorp公式のセキュリティ情報でローテーションと検証の手順を確認し、本記事を含むどの要約よりも公式を優先する。
+
+## まとめ
+
+- CI侵害の後に問うべきは「署名が有効か」だけでなく「新しいバイナリをパイプラインがどれだけ早く信頼するか」。
+- 完全固定のバージョン、コミット済みロックファイル、CIでのread-onlyロックファイルは低コストで効果が高い。
+- プロバイダミラーと短命な認証情報は、侵害時の露出と障害時の影響の両方を抑える。
+- 事案の詳細はまだ明らかになりつつある段階。検証手順はHashiCorpの一次アドバイザリに従う。

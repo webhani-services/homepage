@@ -1,0 +1,107 @@
+---
+title: "After the HashiCorp CI Compromise: Pin, Verify and Stop Auto-Upgrading Terraform"
+description: "HashiCorp reported unauthorized access to its CI systems in early December. What is known so far, what a stolen signing key means downstream, and a concrete hardening checklist for Terraform pipelines."
+date: "2026-12-12"
+status: "published"
+tags: ["Terraform", "Supply Chain Security", "DevOps", "CI/CD", "Infrastructure as Code"]
+thumbnail: ""
+author: "webhani"
+slug: "hashicorp-ci-compromise-terraform-provider-pinning-verification-2026-12-12"
+---
+
+HashiCorp acknowledged suspicious activity in its CI systems on December 5. According to [Aikido's reporting](https://aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk), attackers abused two bot accounts and obtained credentials that reportedly included release signing material, a code-signing service credential, an Artifactory token and a Terraform Registry sync token. HCP Terraform was taken offline after unauthorized access was found. As of the latest updates we read, HashiCorp says its investigation has not found evidence that the signing key was exfiltrated or used to sign a malicious release between December 4 and 8.
+
+Treat all of this as developing. Vendor statements and secondary coverage ([Semgrep](https://semgrep.dev/blog/2026/hashicorp-stolen-signing-keys/), [SecNews](https://www.secnews.gr/en/756703/hashicorp-kleidia-ypografis-terraform-vault/)) differ in emphasis, and we have not seen the primary advisory text. What follows is what we would do in a Terraform-heavy pipeline regardless of how the investigation ends.
+
+## Why a signing key incident is awkward
+
+Most teams verify downloads by checking a signature or checksum. That check answers "was this published by the key holder?" It cannot answer "was the key holder's pipeline intact when it signed?". If a key is stolen, an attacker can produce artifacts that verify perfectly. If it is only suspected stolen, the vendor rotates it, and you lose visibility into what the old key signed in the gap. Semgrep's write-up makes this point well: downstream verification has limits after a CI attack.
+
+So verification is necessary but not sufficient. The practical defenses are the ones that limit *when* your pipeline picks up new binaries.
+
+## 1. Stop auto-upgrading the Terraform binary
+
+Look for anything that fetches "latest": CI images built with `apt install terraform`, setup actions without a pinned version, `tfenv` with `latest`.
+
+```yaml
+# GitHub Actions: pin the version explicitly
+- uses: hashicorp/setup-terraform@v3
+  with:
+    terraform_version: "1.14.3"   # example; use the version you have tested
+    terraform_wrapper: false
+```
+
+Pin the action itself to a commit SHA as well, so a moved tag cannot change what runs:
+
+```yaml
+- uses: hashicorp/setup-terraform@<full-commit-sha>  # v3.x.y
+```
+
+For container-based CI, reference the image by digest rather than tag, and mirror the binary you have vetted into an internal registry or artifact store.
+
+## 2. Pin providers and commit the lock file
+
+Providers are separate binaries with their own checksums. `.terraform.lock.hcl` records hashes for the versions you selected. Commit it and make CI fail when it drifts.
+
+```hcl
+terraform {
+  required_version = "~> 1.14.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "= 6.20.0"  # exact pin; bump deliberately
+    }
+  }
+}
+```
+
+Generate hashes for every platform your team and CI use, so nobody runs `terraform init -upgrade` just to get a missing checksum:
+
+```bash
+terraform providers lock \
+  -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
+```
+
+In CI, run `terraform init -lockfile=readonly`. With that flag, Terraform refuses to modify the lock file, so an unexpected provider version fails the job instead of being accepted silently.
+
+## 3. Use a provider mirror you control
+
+Terraform supports a filesystem or network mirror via CLI configuration. Pointing CI at a mirror you populate on a schedule, after review, removes the live registry from the critical path.
+
+```hcl
+# ~/.terraformrc or TF_CLI_CONFIG_FILE
+provider_installation {
+  network_mirror {
+    url = "https://terraform-mirror.internal.example/providers/"
+  }
+}
+```
+
+This also helps during outages. When HCP Terraform or the registry is unavailable, a mirror keeps plans running.
+
+## 4. Separate the blast radius of credentials
+
+The incident is a reminder of how much a CI system holds. Review your own Terraform pipelines for the same pattern:
+
+- **Long-lived cloud keys in CI secrets.** Replace with OIDC federation (GitHub Actions to AWS IAM roles, for example) so a stolen job token expires quickly.
+- **One role for plan and apply.** Give `plan` a read-only role, and `apply` a separate role that only runs from protected branches or environments with required reviewers.
+- **State access.** Anyone who can read state can often read secrets inside it. Scope the backend bucket policy accordingly and enable access logging.
+
+## 5. If you use HCP Terraform
+
+Check the status page and your organization's audit trail. Rotate API tokens and VCS connection tokens if the vendor recommends it, and re-check which workspaces had auto-apply enabled. Where auto-apply is on, a compromised run environment translates directly into infrastructure change.
+
+## What to do this week
+
+1. Search your repositories and CI images for unpinned Terraform and provider installs.
+2. Commit lock files with multi-platform hashes; switch CI to `-lockfile=readonly`.
+3. Make Terraform upgrades a manual, reviewed PR for now. The vendor itself has advised keeping upgrades manual while the investigation continues.
+4. Review which CI credentials could be used to run `apply`, and shorten their lifetime.
+5. Watch the official HashiCorp security bulletin for rotation and verification guidance, and follow it over any summary, including this one.
+
+## Summary
+
+- The key question after a CI compromise is not only "is the signature valid" but "how soon does my pipeline trust a new binary".
+- Exact pins, committed lock files and read-only lockfile mode in CI are cheap and effective.
+- A provider mirror and short-lived credentials limit both exposure and outage impact.
+- Details of the incident are still emerging; rely on HashiCorp's primary advisory for verification steps.

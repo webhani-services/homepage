@@ -1,0 +1,107 @@
+---
+title: "HashiCorp CI 침해 이후: Terraform은 고정하고 검증하며, 자동 업그레이드는 멈추세요"
+description: "HashiCorp가 12월 초 CI 시스템에 대한 무단 접근을 공개했습니다. 현재까지 알려진 내용, 서명 키가 탈취되었을 때 사용자 측에서 확인할 수 없게 되는 것, 그리고 Terraform Pipeline의 구체적인 강화 항목을 정리합니다."
+date: "2026-12-12"
+status: "published"
+tags: ["Terraform", "Supply Chain Security", "DevOps", "CI/CD", "Infrastructure as Code"]
+thumbnail: ""
+author: "webhani"
+slug: "hashicorp-ci-compromise-terraform-provider-pinning-verification-2026-12-12"
+---
+
+HashiCorp는 12월 5일 CI 시스템에서 의심스러운 활동을 확인했다고 밝혔습니다. [Aikido의 보도](https://aikido.dev/blog/stolen-hashicorp-release-keys-users-at-risk)에 따르면 공격자는 bot 계정 2개를 악용해 릴리스 서명 관련 정보, 코드 서명 서비스 인증 정보, Artifactory Token, Terraform Registry 동기화 Token 등을 확보한 것으로 알려졌습니다. 무단 접근이 확인되면서 HCP Terraform은 한동안 오프라인 상태가 되었습니다. 저희가 확인한 최신 정보 기준으로 HashiCorp는 12월 4일부터 8일 사이에 서명 키가 유출되었거나 악성 릴리스 서명에 사용되었다는 증거를 조사에서 찾지 못했다고 설명합니다.
+
+상황은 계속 변하고 있습니다. 벤더의 설명과 2차 자료([Semgrep](https://semgrep.dev/blog/2026/hashicorp-stolen-signing-keys/), [SecNews](https://www.secnews.gr/en/756703/hashicorp-kleidia-ypografis-terraform-vault/))는 강조점이 다르고, 저희도 1차 Advisory 원문은 확인하지 못했습니다. 아래는 조사 결과와 상관없이 Terraform을 많이 쓰는 Pipeline에서 해 두면 좋은 항목입니다.
+
+## 서명 키 사고가 까다로운 이유
+
+대부분의 팀은 서명이나 Checksum으로 다운로드를 검증합니다. 이 검증이 답해 주는 것은 "키 소유자가 배포한 것인가"이지, "서명 시점에 Pipeline이 온전했는가"가 아닙니다. 키가 탈취되었다면 공격자는 검증을 통과하는 Artifact를 만들 수 있습니다. 탈취가 의심되는 단계에서 벤더가 키를 교체하면, 그 사이 이전 키가 무엇에 서명했는지 사용자는 알 수 없게 됩니다. Semgrep의 글은 CI 공격 이후 하위 단계 검증에 한계가 있다는 점을 잘 짚고 있습니다.
+
+따라서 검증은 필요하지만 충분하지 않습니다. 현실적인 방어는 새 Binary를 Pipeline이 "언제" 신뢰하는지를 제한하는 쪽입니다.
+
+## 1. Terraform 본체의 자동 업그레이드 중지
+
+"latest"를 가져오는 곳을 찾습니다. `apt install terraform`으로 만든 CI Image, Version 없는 setup Action, `latest`로 지정한 `tfenv` 등이 해당합니다.
+
+```yaml
+# GitHub Actions: Version을 명시적으로 고정
+- uses: hashicorp/setup-terraform@v3
+  with:
+    terraform_version: "1.14.3"   # 예시. 검증한 Version을 지정
+    terraform_wrapper: false
+```
+
+Action 자체도 Commit SHA로 고정하면 Tag가 바뀌어도 실행 내용이 달라지지 않습니다.
+
+```yaml
+- uses: hashicorp/setup-terraform@<full-commit-sha>  # v3.x.y
+```
+
+Container 기반 CI에서는 Tag 대신 Digest로 Image를 참조하고, 검증한 Binary를 사내 Registry나 Artifact 저장소에 Mirror해 둡니다.
+
+## 2. Provider 고정과 Lock 파일 Commit
+
+Provider는 별도의 Binary이며 각자 Checksum이 있습니다. `.terraform.lock.hcl`은 선택한 Version의 Hash를 기록합니다. 이 파일을 Commit하고, 차이가 생기면 CI가 실패하도록 합니다.
+
+```hcl
+terraform {
+  required_version = "~> 1.14.0"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "= 6.20.0"  # 정확히 고정. 업데이트는 의도적으로
+    }
+  }
+}
+```
+
+팀과 CI가 사용하는 모든 Platform의 Hash를 미리 생성해 두면, 부족한 Checksum 때문에 `terraform init -upgrade`를 실행할 일이 없습니다.
+
+```bash
+terraform providers lock \
+  -platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64
+```
+
+CI에서는 `terraform init -lockfile=readonly`를 사용합니다. 이 Flag를 쓰면 Terraform이 Lock 파일을 수정하지 않으므로, 예상하지 못한 Provider Version은 조용히 받아들여지지 않고 Job이 실패합니다.
+
+## 3. 직접 관리하는 Provider Mirror 사용
+
+Terraform은 CLI 설정으로 파일 시스템 Mirror나 Network Mirror를 지원합니다. 검토 후 주기적으로 갱신하는 Mirror를 CI의 참조 대상으로 두면 공개 Registry가 핵심 경로에서 빠집니다.
+
+```hcl
+# ~/.terraformrc 또는 TF_CLI_CONFIG_FILE
+provider_installation {
+  network_mirror {
+    url = "https://terraform-mirror.internal.example/providers/"
+  }
+}
+```
+
+장애 시에도 도움이 됩니다. HCP Terraform이나 Registry를 쓸 수 없어도 Mirror가 있으면 plan을 계속 실행할 수 있습니다.
+
+## 4. 인증 정보의 영향 범위 분리
+
+이번 사건은 CI 시스템이 얼마나 많은 권한을 쥐고 있는지 다시 떠올리게 합니다. 자사의 Terraform Pipeline에도 같은 패턴이 없는지 점검합니다.
+
+- **CI Secret에 넣은 장기 Cloud Key**: OIDC Federation(예: GitHub Actions에서 AWS IAM Role)으로 바꿔, 탈취된 Job Token이 빠르게 만료되도록 합니다.
+- **plan과 apply에 같은 Role 사용**: `plan`은 읽기 전용 Role, `apply`는 보호된 Branch나 승인이 필요한 Environment에서만 실행되는 별도 Role로 나눕니다.
+- **State 접근**: State를 읽을 수 있으면 그 안의 Secret도 읽을 수 있는 경우가 많습니다. Backend Bucket 정책을 좁히고 접근 Log를 켭니다.
+
+## 5. HCP Terraform을 사용하는 경우
+
+Status 페이지와 조직의 Audit Log를 확인합니다. 벤더가 권고한다면 API Token과 VCS 연동 Token을 교체하고, auto-apply가 켜진 Workspace도 다시 점검합니다. auto-apply가 켜져 있으면 실행 환경이 침해될 경우 곧바로 인프라 변경으로 이어집니다.
+
+## 이번 주에 할 일
+
+1. Repository와 CI Image에서 고정되지 않은 Terraform/Provider 설치를 검색합니다.
+2. 여러 Platform의 Hash가 담긴 Lock 파일을 Commit하고 CI를 `-lockfile=readonly`로 바꿉니다.
+3. 당분간 Terraform 업그레이드는 수동으로, 리뷰를 거치는 PR로 진행합니다. 벤더도 조사 기간에는 수동 업그레이드를 권고했습니다.
+4. `apply`를 실행할 수 있는 CI 인증 정보를 파악하고 수명을 줄입니다.
+5. 회전과 검증 방법은 HashiCorp 공식 보안 공지를 확인하고, 이 글을 포함한 어떤 요약보다 공식 내용을 우선합니다.
+
+## 정리
+
+- CI 침해 이후에 물어야 할 것은 "서명이 유효한가"만이 아니라 "Pipeline이 새 Binary를 얼마나 빨리 신뢰하는가"입니다.
+- 정확한 Version 고정, Commit된 Lock 파일, CI의 read-only Lock 파일 모드는 비용이 낮고 효과가 큽니다.
+- Provider Mirror와 단기 인증 정보는 침해 시 노출과 장애 시 영향을 모두 줄여 줍니다.
+- 사건의 세부 내용은 아직 밝혀지는 중입니다. 검증 절차는 HashiCorp의 1차 Advisory를 따르세요.

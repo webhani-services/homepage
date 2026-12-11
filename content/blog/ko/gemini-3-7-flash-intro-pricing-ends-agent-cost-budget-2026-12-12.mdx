@@ -1,0 +1,117 @@
+---
+title: "Gemini 3.7 Flash 도입 가격은 12월 31일까지: 비용이 두 배가 되기 전에 Agent 워크로드를 측정하세요"
+description: "Gemini 3.7 Flash의 도입 가격이 12월 31일까지라고 보도되었고, 이후에는 두 배가 됩니다. 실제 작업당 비용을 지금 측정하는 방법과 새 요금이 적용되기 전에 할 수 있는 일을 정리합니다."
+date: "2026-12-12"
+status: "published"
+tags: ["LLM", "Gemini", "AI Agents", "Cost Optimization", "Observability"]
+thumbnail: ""
+author: "webhani"
+slug: "gemini-3-7-flash-intro-pricing-ends-agent-cost-budget-2026-12-12"
+---
+
+Google은 8월 13일 Gemini 3.7 Flash를 출시했습니다. 여러 보도([InfoWorld](https://www.infoworld.com/article/4209622/google-cuts-gemini-3-7-flash-prices-as-enterprise-ai-economics-diverge-and-pro-cadence-slows.html), [eWeek](https://www.eweek.com/news/google-gemini-3-7-flash-coding-agents-pricing/))에 따르면 도입 가격은 12월 31일까지이며, 입력 100만 Token당 $0.75, 출력 $3.75로 알려져 있습니다. 1월 1일부터는 정상 가격인 입력 $1.50, 출력 $7.50이 적용된다고 보도되었습니다. 변경 시점을 다르게 적은 자료도 있으므로, 예산에 반영하기 전에 Google 공식 요금 페이지를 확인하시기 바랍니다.
+
+이 수치가 맞다면 같은 워크로드의 1월 비용은 두 배입니다. 짧은 Prompt를 쓰는 Chat 기능이라면 오차 범위일 수 있습니다. 하지만 긴 Context를 유지하며 Tool 호출을 반복하는 Agent라면 무시할 수 없는 비용 항목이 됩니다. 이 글은 모델의 우열이 아니라, 날짜가 오기 전에 비용을 측정하는 방법을 다룹니다.
+
+## Agent가 더 크게 영향을 받는 이유
+
+Agent의 작업당 비용은 요청 1건의 Token 수가 아닙니다. 단계별 Token 수에 단계 수를 곱한 값이고, 매 단계마다 이전 기록이 다시 전송됩니다. 대략적인 모델은 다음과 같습니다.
+
+```text
+task_cost ≈ Σ over steps ( input_tokens_i × price_in + output_tokens_i × price_out )
+```
+
+Agent Loop에서는 매 단계 기록을 다시 읽기 때문에 입력 Token이 비용의 대부분을 차지합니다. Provider 측 Prompt Caching을 쓸 수 있는 구성이라면 상황이 크게 달라지므로, 카탈로그 수치가 아니라 실제 운영 형태로 측정하세요.
+
+## 1단계: 요청이 아닌 작업 단위로 기록
+
+월별 청구서만 있으면 "어떤 기능의 비용이 올랐는가"에 답할 수 없습니다. 호출 지점에서 Token 수를 기록하고 작업 ID를 붙입니다.
+
+```ts
+type Usage = { inputTokens: number; outputTokens: number; cachedInputTokens?: number };
+
+type PriceBook = { inM: number; outM: number };
+
+const PRICES: Record<string, PriceBook> = {
+  "intro":    { inM: 0.75, outM: 3.75 },
+  "standard": { inM: 1.5,  outM: 7.5 },
+};
+
+export function costUsd(u: Usage, p: PriceBook): number {
+  return (u.inputTokens * p.inM + u.outputTokens * p.outM) / 1_000_000;
+}
+
+export function recordTask(taskId: string, feature: string, steps: Usage[]) {
+  const total = steps.reduce(
+    (a, s) => ({
+      inputTokens: a.inputTokens + s.inputTokens,
+      outputTokens: a.outputTokens + s.outputTokens,
+    }),
+    { inputTokens: 0, outputTokens: 0 },
+  );
+  console.log(JSON.stringify({
+    taskId, feature, steps: steps.length, ...total,
+    costIntro: costUsd(total, PRICES.intro),
+    costStandard: costUsd(total, PRICES.standard),
+  }));
+}
+```
+
+두 가격을 나란히 기록해 두면 현재 Traffic으로 1월 비용을 바로 볼 수 있습니다. 캐시 할인은 Provider마다 다르므로 모델링하지 않았다면 이 값은 상한 추정치입니다.
+
+## 2단계: 비용이 큰 꼬리 찾기
+
+평균은 문제를 가립니다. 기능별로 작업당 비용의 95, 99 Percentile을 뽑아 보세요. 경험상 Agent의 비용 분포는 꼬리가 길어서, 반복 루프를 돌거나 재시도하거나 큰 파일을 읽는 소수의 실행이 비용의 상당 부분을 차지합니다.
+
+흔한 원인은 다음과 같습니다.
+
+- **끝없이 늘어나는 기록**: Tool 결과가 Context에 영원히 남습니다.
+- **큰 Tool 출력**: 10줄이면 충분한 검색이나 파일 읽기가 수천 줄을 반환합니다.
+- **단계 상한이 없는 재시도 Loop**.
+
+이런 부분을 고치는 편이 가격 협상보다 효과가 큰 경우가 많습니다.
+
+## 3단계: 저비용 개선 적용
+
+```ts
+const MAX_STEPS = 12;
+const MAX_TOOL_OUTPUT_CHARS = 8_000;
+
+function clampToolOutput(s: string): string {
+  return s.length <= MAX_TOOL_OUTPUT_CHARS
+    ? s
+    : s.slice(0, MAX_TOOL_OUTPUT_CHARS) + "\n[truncated]";
+}
+```
+
+- 단계 수와 Tool 출력 크기에 상한을 둡니다.
+- 사용이 끝난 오래된 Tool 결과는 요약하거나 제거합니다.
+- 변하지 않는 지시문은 Prompt 앞쪽에 두어, 가능한 경우 Provider 측 캐시가 적용되게 합니다.
+- 단순 분류나 추출 단계는 충분한 범위에서 가장 저렴한 모델로 보내고, 큰 모델은 필요한 단계에만 사용합니다.
+
+## 4단계: 바꾸기 전에 Eval 다시 실행
+
+가격 변경은 선택지를 비교할 계기이지, 자동으로 갈아탈 이유는 아닙니다. 대안을 평가한다면 자사의 Task 집합을 사용하세요. 공개 코딩 Benchmark(한 매체는 Gemini 3.7 Flash가 43.6%, 이전 세대가 34.4%라고 보도했습니다)는 출발점이 되지만, 자사의 Prompt, Tool, 허용 가능한 실패율은 반영하지 않습니다.
+
+최소한의 비교 Harness는 다음과 같습니다.
+
+1. Log에서 실제 작업 30~50개를 골라 정답 결과를 준비합니다.
+2. 같은 Tool과 단계 상한으로 후보 모델마다 실행합니다.
+3. 성공률, 단계 수, Token 수, 성공 1건당 비용을 기록합니다.
+
+비교할 값은 "성공 1건당 비용"입니다. 저렴한 모델이라도 재시도가 늘면 성공당 비용은 더 높을 수 있습니다.
+
+## 12월 31일 전에 할 일
+
+1. 작업 단위 사용량 Log가 없다면 추가합니다.
+2. 12월 Traffic과 정상 요금으로 1월 비용을 계산합니다.
+3. 비용이 큰 패턴(기록 누적, 큰 출력, 단계 상한 없음)을 고칩니다.
+4. 자사 Eval 결과를 근거로 모델이나 Provider를 바꿀 워크로드가 있는지 판단합니다.
+5. 요금 변경이 청구서가 아니라 Alert로 먼저 드러나도록 지출 Alert를 설정합니다.
+
+## 정리
+
+- Gemini 3.7 Flash의 도입 가격은 12월 31일까지로 보도되었습니다. 변경 후 요금은 공식 페이지에서 확인하세요.
+- Agent는 매 단계 입력 Token이 다시 전송되므로 가격 변화에 민감합니다.
+- 자사 Traffic으로 작업당 비용과 성공 1건당 비용을 측정하고, 긴 Context와 무제한 Loop부터 고칩니다.
+- 모델 전환은 자사 Eval에서 얻은 근거에 따라 결정합니다.
