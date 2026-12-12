@@ -16,8 +16,8 @@ export default async function Home() {
   return (
     <div className="flex min-h-screen flex-col">
       <AreaHero />
-      <AreaStatement />
       <AreaServices />
+      <AreaStatement />
       <AreaWorks />
       <AreaBlog posts={latestPosts} />
       <AreaContact />

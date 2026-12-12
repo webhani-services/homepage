@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import DarkModeToggle from "./navigation/DarkModeToggle";
 import DesktopMenu from "./navigation/DesktopMenu";
@@ -54,6 +55,7 @@ const navigationUtils = {
 };
 
 export default function Navigation() {
+  const pathname = usePathname();
   const [isOpen, setIsOpen] = useState(false);
 
   const [isScrolled, setIsScrolled] = useState(false);
@@ -110,9 +112,10 @@ export default function Navigation() {
     setIsDark(!isDark);
   };
 
+  const heroHeader = pathname === "/" && !isScrolled;
   return (
     <nav
-      className={`fixed w-full z-50 transition-all duration-300 backdrop-blur-sm ${background} ${additionalClasses}`}
+      className={`fixed w-full z-50 transition-all duration-300 backdrop-blur-sm ${heroHeader ? "dark bg-[#0f0f0f] border-b border-white/10" : background} ${additionalClasses}`}
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between h-16">
@@ -120,7 +123,7 @@ export default function Navigation() {
             <Link href="/" className="flex items-center">
               <Image
                 src={
-                  isDark
+                  isDark || heroHeader
                     ? navigationData.logo.dark.src
                     : navigationData.logo.light.src
                 }
@@ -140,7 +143,7 @@ export default function Navigation() {
                     : navigationData.logo.light.height
                 }
                 priority
-                className="bg-transparent"
+                className="bg-transparent w-32 md:w-36"
                 style={{
                   objectFit: "contain",
                   objectPosition: "center",

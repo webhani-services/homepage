@@ -10,6 +10,8 @@ const services = [
   "education",
   "digitalContent",
   "outsourcing",
+  "llmServices",
+  "transformation",
 ] as const;
 
 const CompanyBasicInfo = () => {
