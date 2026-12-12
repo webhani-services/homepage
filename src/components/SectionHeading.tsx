@@ -11,26 +11,19 @@ export default function SectionHeading({
   description,
   className = "mb-16",
 }: SectionHeadingProps) {
-  // e.g. en locale "Services" / "Services": show the eyebrow once, keep the h2 for screen readers
-  const isTitleSameAsEyebrow =
-    title.trim().toLowerCase() === eyebrow.trim().toLowerCase();
+  const showEyebrow = title.trim().toLowerCase() !== eyebrow.toLowerCase();
 
   return (
     <div className={className}>
-      {/* Decorative: the h2 carries the meaningful heading */}
-      <span
-        aria-hidden="true"
-        className="reveal block text-5xl md:text-7xl xl:text-8xl font-normal leading-none tracking-[-0.04em] text-gray-900 dark:text-gray-100"
-      >
-        {eyebrow}
-      </span>
-      <h2
-        className={
-          isTitleSameAsEyebrow
-            ? "sr-only"
-            : "reveal reveal-delay-1 mt-6 text-lg md:text-xl font-semibold text-amber-700 dark:text-amber-400"
-        }
-      >
+      {showEyebrow && (
+        <span
+          aria-hidden="true"
+          className="reveal mb-3 block text-xs font-semibold tracking-[0.16em] uppercase text-amber-700 dark:text-amber-400"
+        >
+          {eyebrow}
+        </span>
+      )}
+      <h2 className="reveal text-4xl md:text-6xl font-medium leading-tight tracking-[-0.045em] text-gray-900 dark:text-gray-100">
         {title}
       </h2>
       {description && (

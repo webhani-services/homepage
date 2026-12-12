@@ -12,6 +12,7 @@ const SERVICE_IDS = [
   "digitalContent",
   "outsourcing",
   "llmServices",
+  "transformation",
 ] as const;
 
 export default function AreaServices() {
