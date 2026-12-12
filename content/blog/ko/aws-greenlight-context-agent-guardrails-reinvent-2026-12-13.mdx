@@ -1,0 +1,78 @@
+---
+title: "AWS Greenlight와 Context: AI Agent를 위한 결정적 Guardrail"
+description: "re:Invent 2026에서 발표된 AWS Greenlight(Preview)와 AWS Context(GA). 해결하려는 문제, 아직 확인되지 않은 부분, 자사 환경에서 Rule 기반 통제를 평가하는 방법을 정리합니다."
+date: "2026-12-13"
+status: "published"
+tags: ["AI", "AWS", "Agents", "Security", "Governance"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-greenlight-context-agent-guardrails-reinvent-2026-12-13"
+---
+
+re:Invent 2026은 새 Model과 Instance 이야기가 중심이었지만, Agent를 실제 서비스에 올리는 팀에게 더 실용적인 것은 상대적으로 작은 발표 두 가지였습니다. Preview 단계의 AWS Greenlight와 GA로 보도된 AWS Context입니다. 둘 다 "Agent가 사내 Data를 다루는데 Rule은 Prompt 안에만 있다"는 문제를 겨냥합니다.
+
+이 글은 AWS 발표와 2차 보도를 바탕으로 합니다. 가격, 지원 Region, 세부 동작은 확인하지 못했으므로 도입을 검토하기 전에 AWS 공식 페이지에서 확인하십시오.
+
+## 발표된 내용
+
+AWS와 각 매체 보도에 따르면 다음과 같습니다.
+
+- **AWS Greenlight**: 자동 추론(automated reasoning) Service입니다. 자연어로 작성한 Rule을, Model에게 "지키도록 부탁"하는 방식이 아니라 결정적으로 평가되는 통제로 변환합니다. Preview 단계이며 Kiro의 Power, 그리고 Claude Code·Codex용 Plugin으로 제공된다고 보도되었습니다. Multi-agent 지원은 향후 계획으로 알려져 있습니다.
+- **AWS Context**: Data, 업무 용어, Rule 사이의 관계를 나타내는 Context Graph를 구축합니다. GA로 보도되었으나 Snowflake와 Databricks Catalog 연동은 아직 Preview입니다.
+
+Amazon Bedrock용 Claude Managed Agents(Preview)도 언급되었지만, 이 부분은 저희가 검증하지 않았습니다.
+
+## 결정적 통제가 필요한 이유
+
+Prompt로 적은 Policy("500달러 초과 환불 금지", "운영 Table 접근 금지")는 강제가 아니라 부탁입니다. 999번 지키다가도, 긴 Tool 호출 연쇄 끝에 1000번째에 어길 수 있습니다. 일반적인 대응은 Agent와 Side Effect 사이에 코드로 된 검사를 두는 것이었습니다.
+
+Model 바깥에서 Rule을 평가하는 Layer는 이 발상을 재사용 가능하게 만든 것입니다. 설계에서 중요한 질문은 검사를 어디에 두고, 무엇을 볼 수 있게 하느냐입니다.
+
+```ts
+type ToolCall = { tool: string; args: Record<string, unknown>; actor: string };
+type Decision = { allow: true } | { allow: false; reason: string };
+
+// Agent는 제안만 하고, 판단은 이 함수가 합니다. Model은 호출하지 않습니다.
+export function authorize(call: ToolCall): Decision {
+  if (call.tool === "issue_refund") {
+    const amount = Number(call.args.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { allow: false, reason: "invalid amount" };
+    }
+    if (amount > 500) {
+      return { allow: false, reason: "500 초과 환불은 사람의 승인이 필요합니다" };
+    }
+  }
+  if (call.tool === "run_sql" && /\b(drop|truncate|delete)\b/i.test(String(call.args.query))) {
+    return { allow: false, reason: "파괴적인 SQL은 허용되지 않습니다" };
+  }
+  return { allow: true };
+}
+```
+
+이렇게 직접 작성한 Rule도 동작하지만, 문서화된 Policy와 어긋나기 쉽고 개발자가 아닌 사람은 읽을 수 없습니다. 자연어 Rule을 검사로 Compile해 주는 Service는 이 간극을 메우겠다는 약속입니다. 실제로 그런지는 Preview 기간에 확인해야 할 부분입니다.
+
+## 의존하기 전에 확인할 것
+
+운영 경로에 Rule Engine을 넣기 전에 작은 평가를 해 보시길 권합니다.
+
+1. **Rule 충실도**: 컴플라이언스나 지원 부서가 이미 가진 Policy 10개를 작성하고, Compile된 Rule이 의도와 같은지 확인합니다. 경계값(정확히 500, 음수, 누락된 Field)도 포함합니다.
+2. **장애 시 동작**: Service에 접근할 수 없을 때 Agent가 fail closed로 동작하는지 봅니다. fail open인 Guardrail은 Logging 도구일 뿐입니다.
+3. **Latency**: Agent는 Tool을 자주 호출합니다. 호출당 Overhead를 측정하고, 모든 호출을 검사할지 Side Effect가 있는 호출만 검사할지 정합니다.
+4. **감사 가능성**: 판정마다 적용된 Rule과 입력을 Log로 남겨, 거부된 작업을 나중에 설명할 수 있어야 합니다.
+5. **적용 범위**: 검사는 그 경로를 지나는 호출만 보호합니다. Agent가 직접 닿을 수 있는 Tool이 있다면 Policy는 우회됩니다.
+
+## Data 측면: Context Graph
+
+Context는 다른 종류의 실패를 다룹니다. "활성 고객"의 정의가 시스템마다 세 가지라서, Agent가 자신 있게 엉뚱한 Table에서 답하는 문제입니다. 용어, 소유자, Rule의 Graph는 올바른 정의를 전달하는 방법으로 타당합니다. 다만 같은 주의가 필요합니다. Graph는 관리될 때만 가치가 있고, 오래된 정의는 권위 있어 보이기 때문에 없는 것보다 나쁩니다.
+
+시도해 본다면, 이미 Report에서 혼선이 생기는 업무 용어 5개를 골라 답변이 일관되어지는지 측정해 보십시오.
+
+## webhani의 권장 사항
+
+- Greenlight는 의존 대상이 아니라 Sandbox에서 평가할 대상으로 다루는 것이 적절합니다. Preview이며 Multi-agent 지원도 아직입니다.
+- 무엇을 쓰든 강제는 Model 바깥에 두고 fail closed로 구성합니다.
+- 절대 일어나서는 안 되는 소수의 작업에는 위와 같은 최소한의 코드 내 검사를 남겨 둡니다. 비용이 낮고, Managed Service가 바뀌거나 사라져도 동작합니다.
+- 거부 내역을 Log로 남깁니다. Agent의 동작과 Policy가 어긋나는 지점을 알려 주는 가장 유용한 Signal입니다.
+
+중요한 것은 제품보다 Pattern입니다. Model이 말로 우회할 수 없는 Rule이 있어야 Agent에게 실제 권한을 줄 수 있습니다. AWS가 Managed 버전을 내놓았다는 것은 이 Pattern이 표준이 되고 있다는 신호이며, Tool Layer를 한 지점에서 Policy 검사를 끼워 넣을 수 있는 구조로 정리해 둘 좋은 계기입니다.

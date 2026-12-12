@@ -1,0 +1,86 @@
+---
+title: "Kubernetes 1.38 アップグレード前チェックリスト:cgroup driver・kube-proxy IPVS・kubectl"
+description: "Kubernetes 1.38は2026年12月16日のリリースが予定されています。リリースチームのプレビューにある変更のうち、アップグレードで問題になりうる3点を、リリース前に確認する方法をまとめます。"
+date: "2026-12-13"
+status: "published"
+tags: ["Kubernetes", "Cloud", "DevOps", "Containers", "Infrastructure"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-pre-upgrade-checklist-cgroup-driver-ipvs-2026-12-13"
+---
+
+Kubernetesのリリースチームは、v1.38を2026年12月16日(水)にリリースする予定です。まだ出ておらず、チームの「sneak peek」記事も、リリースまでに内容が変わる可能性があると断っています。それでも、アップグレード時に静かに失敗しやすい項目がいくつかあり、確認は数分で済みます。圧力のない今のうちに確認しておきましょう。
+
+本記事は、リリースチームのプレビューと二次的な解説に基づいています。1.38の公開後は、公式のリリースノートとチェンジログで各項目を確認してください。
+
+## プレビューで指摘されている点
+
+1. **kubeletは、使用するcgroup driverをコンテナランタイムから教えてもらう形になります。** 現在はkubeletとランタイムを別々に設定しており、不一致はノードがReadyにならない典型的な原因です。
+2. **kubectlのWebSocket関連のオプトアウト用環境変数が削除されます。** 旧挙動を強制するためにスクリプトやCIイメージで設定している場合、効かなくなります。
+3. **kube-proxyのIPVSモードは、解説記事では廃止方向とされています。** 3点の中では最も確度が低く、削除日ではなく計画上のシグナルとして扱ってください。
+
+ほかにもEvictionRequest API、pod-level resourcesのstable化の可能性、稼働中のPodへのコンテナ追加などが挙げられていますが、これらは追加機能で、アップグレードのリスクではありません。
+
+## 1. cgroup driver:不一致を確認する
+
+kubeletとcontainerd(またはCRI-O)には、それぞれcgroup driverの設定があります。両者は一致している必要があり、systemdベースのホストでは通常`systemd`を選びます。今回の変更で、ランタイムが正となります。両者が現在食い違っているノードや、kubeletの設定が特殊なランタイムの既定値を上書きしているノードが、最も壊れやすいです。
+
+ノードで確認する例です。
+
+```bash
+# kubeletの設定
+grep -i cgroupDriver /var/lib/kubelet/config.yaml
+
+# containerd (CRI) の設定
+containerd config dump | grep -i SystemdCgroup
+
+# ノードが実際に使っているもの
+stat -fc %T /sys/fs/cgroup   # cgroup2fs ならcgroup v2
+```
+
+containerdでは`SystemdCgroup = true`が`cgroupDriver: systemd`に対応します。設定が混在している場合や、kubeletにdriverを報告する機能に対応するバージョンより古いランタイムを使っている場合は、Kubernetesより先にランタイムを更新する計画を立ててください。1.38のkubeletが期待する最小バージョンは、ランタイムのリリースノートで確認します。
+
+フリート全体のノードを直接編集するのは避けてください。イメージやノードのブートストラップ設定を直し、ノードをローリングで入れ替えます。
+
+## 2. kubectl:自動化スクリプトをgrepする
+
+kubectlのWebSocketベースの挙動を無効にする環境変数をスクリプト、CIジョブ、コンテナイメージで設定している場合、効果がなくなります。リポジトリとベースイメージを検索してください。
+
+```bash
+# リポジトリ内のkubectl関連の環境変数を検索
+grep -rE "KUBECTL_[A-Z_]*(WEBSOCKET|PORT_FORWARD|REMOTE_COMMAND)" . \
+  --include='*.sh' --include='*.yml' --include='*.yaml' --include='Dockerfile*'
+```
+
+正確な変数名はプレビューとリリースノートに記載があります。上のgrepは出発点で、見落とす可能性があります。見つかった場合は、なぜ追加されたかを確認してください。多くは、WebSocketのアップグレードを通さないプロキシやAPIゲートウェイへの回避策でした。そこが検証すべき点です。1.38のクライアントで、実際のアクセス経路を通して`kubectl exec`と`kubectl port-forward`を試してください。
+
+kubectlのバージョンスキューポリシーにも注意が必要です。クライアントはAPIサーバーと±1マイナーバージョンの範囲でサポートされます。コントロールプレーンより先にクライアントイメージを更新しても範囲内なら問題ありませんが、テストはしてください。
+
+## 3. kube-proxy IPVS:使っているか把握する
+
+```bash
+kubectl -n kube-system get cm kube-proxy -o jsonpath='{.data.config\.conf}' | grep -i '^mode'
+```
+
+`mode: ipvs`の場合、廃止が見込まれる機能に依存しています。確認できた範囲では、1.38で対応が強制されることはなさそうですが、リリースノートに削除が載ってから慌てるのではなく、自分たちのペースで移行先(iptablesまたはnftablesモード、あるいはkube-proxyを置き換えるCNI)を計画しておきましょう。
+
+## 一般的なアップグレード手順
+
+1.38の内容にかかわらず、次の手順でリスクを下げられます。
+
+- **リリースノートの「Urgent Upgrade Notes」と「Deprecations」を最初に読む。** 機能一覧よりも重要です。
+- **本番以外のクラスタを先に更新**し、実際のワークロードで数日間動かします。
+- **`kubent`や`pluto`などのスキャナ**で、マニフェストとHelm chartのAPI非推奨を確認します。
+- **本番は最初のパッチリリース(1.38.1以降)を待つ。** 特別な理由がなければ、初期のマイナーは数週間で修正が入ることが多いです。
+- **コントロールプレーン、次にノードの順**で、ノードプールを1つずつ、PodDisruptionBudgetを設定したうえで更新します。
+- **ノードのロールバック手段**として、戻せる以前のノードイメージを用意します。
+
+## まとめ
+
+| 項目 | リスク | 確認方法 |
+|---|---|---|
+| ランタイムが報告するcgroup driver | ノードがReadyにならない | ノードイメージごとにkubeletとランタイムの設定を比較 |
+| kubectlのWebSocket環境変数の削除 | スクリプトの挙動が静かに変わる | リポジトリとイメージをgrepし、execとport-forwardを検証 |
+| kube-proxy IPVS | 将来の削除 | `mode`を確認し、移行を計画 |
+
+リリースまであと数日です。今1時間かけて点検するほうが、リリース週にスタックしたノードプールをデバッグするよりずっと安上がりです。

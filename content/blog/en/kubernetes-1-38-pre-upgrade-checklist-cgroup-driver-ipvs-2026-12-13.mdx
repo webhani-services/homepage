@@ -1,0 +1,86 @@
+---
+title: "Kubernetes 1.38 Pre-Upgrade Checklist: cgroup Driver, kube-proxy IPVS, kubectl"
+description: "Kubernetes 1.38 is targeted for December 16, 2026. Three changes in the release team's preview can break clusters on upgrade. How to check each one before the release lands."
+date: "2026-12-13"
+status: "published"
+tags: ["Kubernetes", "Cloud", "DevOps", "Containers", "Infrastructure"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-pre-upgrade-checklist-cgroup-driver-ipvs-2026-12-13"
+---
+
+The Kubernetes release team is targeting Wednesday, December 16, 2026 for v1.38. Nothing has shipped yet, and the team's "sneak peek" post says its list may change before release. Still, a few items in it are the kind that fail quietly on upgrade, and checking them takes minutes. Do it now, while there is no pressure.
+
+This post is based on the release team's preview and secondary commentary. Confirm each item against the official release notes and changelog once 1.38 is published.
+
+## What the preview flags
+
+1. **The kubelet will expect the container runtime to tell it which cgroup driver to use.** Today, the kubelet and the runtime are configured separately, and a mismatch is a classic cause of nodes that never become Ready.
+2. **WebSocket opt-out environment variables are removed from kubectl.** If your scripts or CI images set them to force the old behavior, that stops working.
+3. **kube-proxy IPVS mode is described by commentary as on its way out.** This is the least firm of the three. Treat it as a planning signal, not a removal date.
+
+Other items were mentioned (an EvictionRequest API, pod-level resources possibly reaching stable, adding a container to a running pod), but they are additions, not upgrade risks.
+
+## 1. cgroup driver: check for mismatch
+
+The kubelet and containerd (or CRI-O) each have a cgroup driver setting. The two must agree, and on systemd-based hosts the usual choice is `systemd`. With the change, the runtime becomes the source of truth. A node where the two currently disagree, or where the kubelet setting is overriding an unusual runtime default, is the one most likely to break.
+
+Check a node:
+
+```bash
+# kubelet config
+grep -i cgroupDriver /var/lib/kubelet/config.yaml
+
+# containerd (CRI) config
+containerd config dump | grep -i SystemdCgroup
+
+# what the node is actually using
+stat -fc %T /sys/fs/cgroup   # cgroup2fs means cgroup v2
+```
+
+For containerd, `SystemdCgroup = true` pairs with `cgroupDriver: systemd`. If you see a mix, or a runtime older than the version that supports reporting its driver to the kubelet, plan the runtime upgrade before the Kubernetes one. Check the runtime's release notes for the minimum version the 1.38 kubelet expects.
+
+Do not edit nodes in place across the fleet. Fix the image or the node bootstrap config, then roll nodes.
+
+## 2. kubectl: grep your automation
+
+If any script, CI job or container image sets an environment variable to turn off kubectl's WebSocket-based behavior, it will stop having an effect. Search for it in your repositories and base images.
+
+```bash
+# Search your repos for kubectl env overrides
+grep -rE "KUBECTL_[A-Z_]*(WEBSOCKET|PORT_FORWARD|REMOTE_COMMAND)" . \
+  --include='*.sh' --include='*.yml' --include='*.yaml' --include='Dockerfile*'
+```
+
+The exact variable names are in the preview and release notes. The grep above is a starting point and may miss them. If you find any, ask why they were added. Typically it was a workaround for a proxy or API gateway that did not pass WebSocket upgrades. That is the thing to test: run `kubectl exec` and `kubectl port-forward` through your real access path on a 1.38 client.
+
+Also remember kubectl's version skew policy: the client is supported within one minor version of the API server. Upgrading the client image before the control plane is fine in that range, but test it.
+
+## 3. kube-proxy IPVS: know whether you use it
+
+```bash
+kubectl -n kube-system get cm kube-proxy -o jsonpath='{.data.config\.conf}' | grep -i '^mode'
+```
+
+If `mode: ipvs`, you depend on a feature that commentators expect to be deprecated. Nothing forces action in 1.38 based on what we have seen, but plan the migration path (the iptables or nftables modes, or a CNI that replaces kube-proxy) on your own schedule, not when a removal appears in release notes.
+
+## The general upgrade routine
+
+Whatever 1.38 contains, the same steps reduce risk:
+
+- **Read the release notes' "Urgent Upgrade Notes" and "Deprecations" first.** They matter more than the feature list.
+- **Upgrade a non-production cluster first** and keep it running for a few days with real workloads.
+- **Check API deprecations** with a scanner such as `kubent` or `pluto` against your manifests and Helm charts.
+- **Wait for the first patch release** (1.38.1 or later) for production unless you have a reason not to. Early minors often get fixes within weeks.
+- **Upgrade the control plane, then nodes**, one pool at a time, with PodDisruptionBudgets in place.
+- **Have a rollback plan** for nodes: a previous node image you can roll back to.
+
+## Summary
+
+| Item | Risk | Check |
+|---|---|---|
+| Runtime-reported cgroup driver | Nodes fail to become Ready | Compare kubelet and runtime settings per node image |
+| kubectl WebSocket env vars removed | Scripts silently change behavior | Grep repos and images, test exec and port-forward |
+| kube-proxy IPVS | Future removal | Check `mode`, plan migration |
+
+The release is days away. A one-hour audit now is cheaper than debugging a stuck node pool on release week.

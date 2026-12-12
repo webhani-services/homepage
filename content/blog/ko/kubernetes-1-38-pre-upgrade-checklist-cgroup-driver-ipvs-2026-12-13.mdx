@@ -1,0 +1,86 @@
+---
+title: "Kubernetes 1.38 업그레이드 전 체크리스트: cgroup Driver, kube-proxy IPVS, kubectl"
+description: "Kubernetes 1.38은 2026년 12월 16일 Release가 목표입니다. Release Team의 Preview에서 업그레이드 시 문제가 될 수 있는 3가지 변경을 Release 전에 확인하는 방법을 정리합니다."
+date: "2026-12-13"
+status: "published"
+tags: ["Kubernetes", "Cloud", "DevOps", "Containers", "Infrastructure"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-pre-upgrade-checklist-cgroup-driver-ipvs-2026-12-13"
+---
+
+Kubernetes Release Team은 v1.38을 2026년 12월 16일(수)에 Release하는 것을 목표로 하고 있습니다. 아직 출시되지 않았고, 팀의 "sneak peek" 글도 Release 전에 목록이 바뀔 수 있다고 밝히고 있습니다. 그래도 목록에는 업그레이드 시 조용히 실패하기 쉬운 항목이 몇 가지 있고, 확인에는 몇 분이면 충분합니다. 압박이 없는 지금 확인해 두십시오.
+
+이 글은 Release Team의 Preview와 2차 해설을 바탕으로 합니다. 1.38이 공개되면 공식 Release Note와 Changelog에서 각 항목을 확인하십시오.
+
+## Preview에서 언급된 사항
+
+1. **kubelet은 사용할 cgroup Driver를 Container Runtime으로부터 전달받게 됩니다.** 현재는 kubelet과 Runtime을 따로 설정하며, 둘이 불일치하는 것은 Node가 Ready가 되지 않는 전형적인 원인입니다.
+2. **kubectl의 WebSocket 관련 Opt-out 환경 변수가 제거됩니다.** 예전 동작을 강제하려고 Script나 CI Image에서 설정해 두었다면 더 이상 동작하지 않습니다.
+3. **kube-proxy IPVS 모드는 해설 기사에서 단계적 폐지 방향으로 언급됩니다.** 세 가지 중 가장 확실하지 않은 항목이며, 제거 일정이 아니라 계획용 Signal로 받아들이십시오.
+
+EvictionRequest API, Pod-level Resources의 Stable 가능성, 실행 중인 Pod에 Container 추가 같은 항목도 언급되었지만, 이들은 추가 기능이며 업그레이드 Risk는 아닙니다.
+
+## 1. cgroup Driver: 불일치 확인
+
+kubelet과 containerd(또는 CRI-O)는 각각 cgroup Driver 설정을 가지고 있습니다. 둘은 일치해야 하며, systemd 기반 Host에서는 보통 `systemd`를 선택합니다. 이번 변경으로 Runtime이 기준이 됩니다. 현재 둘이 서로 다른 Node나, kubelet 설정이 특이한 Runtime 기본값을 덮어쓰고 있는 Node가 가장 깨지기 쉽습니다.
+
+Node에서 확인하는 예입니다.
+
+```bash
+# kubelet 설정
+grep -i cgroupDriver /var/lib/kubelet/config.yaml
+
+# containerd (CRI) 설정
+containerd config dump | grep -i SystemdCgroup
+
+# Node가 실제로 사용하는 것
+stat -fc %T /sys/fs/cgroup   # cgroup2fs 이면 cgroup v2
+```
+
+containerd에서는 `SystemdCgroup = true`가 `cgroupDriver: systemd`와 짝을 이룹니다. 설정이 섞여 있거나, kubelet에 Driver를 알려 주는 기능을 지원하는 Version보다 오래된 Runtime을 쓰고 있다면, Kubernetes보다 Runtime 업그레이드를 먼저 계획하십시오. 1.38 kubelet이 요구하는 최소 Version은 Runtime의 Release Note에서 확인합니다.
+
+Fleet 전체의 Node를 직접 수정하지 마십시오. Image나 Node Bootstrap 설정을 고친 뒤 Node를 Rolling 방식으로 교체합니다.
+
+## 2. kubectl: 자동화 Script를 grep
+
+kubectl의 WebSocket 기반 동작을 끄는 환경 변수를 Script, CI Job, Container Image에서 설정하고 있다면 효과가 없어집니다. Repository와 Base Image에서 검색해 보십시오.
+
+```bash
+# Repository에서 kubectl 관련 환경 변수 검색
+grep -rE "KUBECTL_[A-Z_]*(WEBSOCKET|PORT_FORWARD|REMOTE_COMMAND)" . \
+  --include='*.sh' --include='*.yml' --include='*.yaml' --include='Dockerfile*'
+```
+
+정확한 변수 이름은 Preview와 Release Note에 있습니다. 위 grep은 출발점일 뿐이며 놓치는 항목이 있을 수 있습니다. 발견되면 왜 추가되었는지 확인하십시오. 대개 WebSocket Upgrade를 통과시키지 않는 Proxy나 API Gateway에 대한 우회책이었습니다. 그 부분이 검증 대상입니다. 1.38 Client로 실제 접근 경로를 통해 `kubectl exec`와 `kubectl port-forward`를 실행해 보십시오.
+
+kubectl의 Version Skew Policy도 기억해야 합니다. Client는 API Server와 ±1 Minor Version 범위에서 지원됩니다. Control Plane보다 먼저 Client Image를 올려도 범위 안이면 괜찮지만, 테스트는 하십시오.
+
+## 3. kube-proxy IPVS: 사용 여부 파악
+
+```bash
+kubectl -n kube-system get cm kube-proxy -o jsonpath='{.data.config\.conf}' | grep -i '^mode'
+```
+
+`mode: ipvs`라면 폐지가 예상되는 기능에 의존하고 있는 것입니다. 확인된 범위에서는 1.38에서 대응이 강제되지 않는 것으로 보이지만, Release Note에 제거가 등재된 뒤에 서두르기보다 자체 일정으로 이전 경로(iptables 또는 nftables 모드, 혹은 kube-proxy를 대체하는 CNI)를 계획해 두십시오.
+
+## 일반적인 업그레이드 절차
+
+1.38에 무엇이 들어 있든 다음 절차가 Risk를 줄입니다.
+
+- **Release Note의 "Urgent Upgrade Notes"와 "Deprecations"를 먼저 읽습니다.** 기능 목록보다 중요합니다.
+- **운영이 아닌 Cluster를 먼저 업그레이드**하고, 실제 Workload로 며칠 운영합니다.
+- **`kubent`나 `pluto` 같은 Scanner**로 Manifest와 Helm Chart의 API Deprecation을 확인합니다.
+- **운영은 첫 Patch Release(1.38.1 이상)를 기다립니다.** 특별한 이유가 없다면 그렇게 하십시오. 초기 Minor는 몇 주 안에 수정이 들어가는 경우가 많습니다.
+- **Control Plane, 그다음 Node 순서**로, Node Pool을 하나씩, PodDisruptionBudget을 설정한 상태에서 진행합니다.
+- **Node Rollback 수단**으로 되돌릴 수 있는 이전 Node Image를 준비합니다.
+
+## 정리
+
+| 항목 | Risk | 확인 방법 |
+|---|---|---|
+| Runtime이 알려 주는 cgroup Driver | Node가 Ready가 되지 않음 | Node Image별로 kubelet과 Runtime 설정 비교 |
+| kubectl WebSocket 환경 변수 제거 | Script 동작이 조용히 바뀜 | Repository와 Image를 grep, exec와 port-forward 검증 |
+| kube-proxy IPVS | 향후 제거 | `mode` 확인 후 이전 계획 수립 |
+
+Release까지 며칠 남지 않았습니다. 지금 한 시간 점검하는 것이 Release 주간에 멈춘 Node Pool을 디버깅하는 것보다 훨씬 쌉니다.
