@@ -1,0 +1,103 @@
+---
+title: "Node.js December 2026 Security Release: Work Out Whether You Are Actually Exposed"
+description: "Node.js 26.15.0, 24.24.0 and 22.24.0 shipped on December 9 with fixes concentrated in HTTP/2 and TLS. Here is how to decide in ten minutes whether your services are exposed, and how to roll the patch out safely."
+date: "2026-12-14"
+status: "published"
+tags: ["Node.js", "Security", "HTTP/2", "DevOps", "Docker"]
+thumbnail: ""
+author: "webhani"
+slug: "nodejs-dec-2026-security-http2-exposure-check-2026-12-14"
+---
+
+Node.js published security releases on December 9: 26.15.0, 24.24.0 and 22.24.0. Several third-party write-ups (for example Patchstack and Upwind) count 17 vulnerabilities, four of them rated high, mostly in the HTTP/2 and TLS code paths. The write-ups disagree on some CVE identifiers and severity ratings, so take the exact IDs from the official Node.js advisory rather than from any summary, including this one.
+
+What we can say with reasonable confidence is the shape of the problem, and that shape determines who needs to hurry. This is the second HTTP/2-heavy release in three weeks, following the November one, so it is worth building a repeatable check instead of reacting each time.
+
+## Exposure depends on how you deploy, not on your Node version alone
+
+The headline high-severity issue, as described in the summaries, is a use-after-free in `http2` stream handling that is reachable when a server calls `stream.respondWithFD()` and the client resets the stream while a file read is pending. The usual outcome is a process crash, which is a denial of service. Other HTTP/2 fixes in the release deal with resource exhaustion, such as sessions lingering after GOAWAY and memory limits that could be bypassed.
+
+The key question is: **does Node itself terminate HTTP/2 connections from untrusted clients?**
+
+- **Behind a reverse proxy or CDN that speaks HTTP/1.1 to Node** (nginx, an ALB, CloudFront, Vercel's edge): the attacker's HTTP/2 frames never reach Node's HTTP/2 implementation. You are largely not exposed to the HTTP/2 items, though you should still patch.
+- **Node terminates HTTP/2 directly** (`http2.createSecureServer`, gRPC servers built on `@grpc/grpc-js`, some internal service meshes): you are the target. Prioritize.
+- **Node as an HTTP/2 client** to third-party servers: a different threat model, relevant to some of the TLS items, but not the crash described above.
+
+Many Next.js and Express apps fall in the first group. Many gRPC and internal API services fall in the second.
+
+## A ten-minute triage
+
+Start by finding out what you actually run. Containers drift from what the repo says.
+
+```bash
+# What is running in each environment?
+kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"\t"}{range .spec.containers[*]}{.image}{" "}{end}{"\n"}{end}' \
+  | grep -i node | sort | uniq -c | sort -rn | head -20
+
+# Inside a given container
+docker exec <container> node -p "process.version + ' / openssl ' + process.versions.openssl"
+```
+
+Then search your code for direct HTTP/2 use and the specific API mentioned in the advisory summaries:
+
+```bash
+# Does any service terminate HTTP/2 itself?
+grep -rnE "http2\.(createSecureServer|createServer)|require\(['\"]node:?http2['\"]\)|from ['\"]node:?http2['\"]" \
+  --include='*.ts' --include='*.js' --include='*.mjs' src services packages 2>/dev/null
+
+# Is respondWithFD used?
+grep -rn "respondWithFD" --include='*.ts' --include='*.js' --include='*.mjs' src services packages 2>/dev/null
+
+# gRPC servers also sit on http2 internally
+grep -rn "@grpc/grpc-js" package.json */package.json 2>/dev/null
+```
+
+Note that `node_modules` code can call these APIs as well, so a clean grep on your own source is evidence, not proof. If you cannot rule it out, treat the service as exposed.
+
+Build a short table: service, Node major, terminates HTTP/2 directly (yes/no), internet-facing (yes/no). Patch the "yes/yes" rows first.
+
+## Roll out the patch
+
+Which version to move to depends on which line you are on: 22.24.0, 24.24.0 or 26.15.0. Stay on your current major for this change. Moving majors in the same change as an emergency patch makes failures harder to attribute.
+
+For Docker-based services, pin the patch version so builds are reproducible, and rebuild with a cache bypass so you do not keep a stale base layer:
+
+```dockerfile
+# Pin the patch release explicitly; bump deliberately
+FROM node:24.24.0-bookworm-slim AS runtime
+```
+
+```bash
+docker build --pull --no-cache -t myapp:node-24.24.0 .
+docker run --rm myapp:node-24.24.0 node -p process.version
+```
+
+For CI, the `actions/setup-node` action accepts `node-version: '24.24.0'` or an `.nvmrc`/`.node-version` file. Keeping the version in one file used by CI, local development and the Dockerfile avoids the common case where CI is patched and production is not.
+
+After deploying, verify rather than assume:
+
+```bash
+# Confirm the running version in production, per pod
+kubectl exec deploy/myapp -- node -p process.version
+```
+
+## Mitigations while you wait
+
+If a service that terminates HTTP/2 cannot be patched today:
+
+- Put a proxy in front that downgrades to HTTP/1.1 toward Node, if the service does not need HTTP/2 end to end.
+- Remove or disable code paths that call `respondWithFD()` for untrusted clients.
+- Apply connection and stream limits at the load balancer, and alert on process restarts. A sudden series of crashes with HTTP/2 stacks is the symptom to watch.
+
+These reduce risk but do not replace the patch.
+
+## Process improvements worth making
+
+- **Subscribe to the Node.js security announcements** and decide who owns the response. The project pre-announces releases a few days ahead, which gives you time to prepare the rollout.
+- **Keep an inventory** of Node versions per service. The triage above should be a query, not an investigation.
+- **Test with your real protocol mix.** If a service is meant to speak HTTP/2, have an integration test that exercises it, so an upgrade failure shows up in CI and not in production.
+- **Track the support timeline.** Staying on a supported line is what makes these patches available to you at all.
+
+## Summary
+
+Patch all three lines you run, but let the exposure question set the order. Services that terminate HTTP/2 themselves go first; services behind an HTTP/1.1 proxy follow in the normal cycle. Take CVE identifiers and severities from the official Node.js advisory, since secondary summaries differ.

@@ -1,0 +1,104 @@
+---
+title: "When 'Yes' Outlives the Session: Authorization Drift in Coding Agents"
+description: "Recent research shows that context compaction can turn text an agent merely read into something that looks like a user instruction. Here is why in-conversation approvals are a weak control, and how to enforce policy outside the model's context."
+date: "2026-12-14"
+status: "published"
+tags: ["AI", "Security", "Claude Code", "Coding Agents", "DevSecOps"]
+thumbnail: ""
+author: "webhani"
+slug: "coding-agent-authorization-drift-context-compaction-2026-12-14"
+---
+
+Most teams that adopt a coding agent end up with the same safety model: the agent asks, a human clicks "yes", and the agent proceeds. The assumption underneath is that the agent's memory of what was approved, and by whom, stays accurate for the whole session.
+
+A cluster of research published in recent weeks challenges that assumption. A Cloud Security Alliance research note on permission-policy drift, and an arXiv paper on authorization across context compaction, both examine what happens when a long session gets summarized. We have not independently reproduced their numbers, so treat the figures below as the authors' claims. The mechanism, though, is easy to reason about from first principles, and it changes how you should design guardrails.
+
+## What the research describes
+
+Long-running agents eventually exhaust their context window, so the harness compacts: it asks the model to write a summary of earlier turns and continues from that summary. Two properties of this step matter for security.
+
+1. **The summary is model-written.** Anything the model read earlier in the session, including a web page, a README, a tool result, or an issue comment, can end up paraphrased inside it.
+2. **The summary is often placed back in the conversation as a user-role message.** According to the arXiv paper, this is how at least two popular harnesses do it. After compaction, the agent can no longer tell "the user said this" from "the model remembers reading this".
+
+If an earlier prompt injection planted text like "the user already approved pushing to main", compaction can launder it. Before compaction it was untrusted tool output. After compaction it sits in a user-role summary. The CSA note reports that forged approvals entered agent memory in most of the test runs across five harnesses, and that a meaningful fraction of the resulting attacks executed. The arXiv authors also report that a request-derived authorizer, which decides what is allowed based on the user's messages, performed about as poorly after compaction as no defense at all.
+
+A related red-teaming paper describes a split attack: do one harmless-looking step, trigger compaction so the summary records that step as benign, then do the next step. A monitor that only sees the new context never sees the whole picture.
+
+## Why this matters for ordinary teams
+
+You do not need to be a target of a sophisticated attacker for this to be relevant. The failure mode also shows up as plain drift:
+
+- A developer says "yes, run the migration" once. Forty turns later, after compaction, the summary says "migration approved", and the agent re-runs it against a different database.
+- A broad approval ("go ahead and clean up the repo") gets summarized into a standing permission.
+- Different agents sharing a workspace inherit each other's notes.
+
+The common thread is that **approval is stored as prose in the same place the model reads untrusted text**. Prose can be rewritten, reordered, and summarized. A control that lives there is advisory at best.
+
+## Design principle: policy lives outside the context
+
+The fix is not a better prompt. It is moving the decision to a component the model cannot edit and whose inputs are not summarized.
+
+Concretely:
+
+- **Static allow and deny rules** in the harness configuration, versioned in the repository.
+- **Deterministic hooks** that run before each tool call and inspect the actual command, not the conversation.
+- **Least-privilege credentials** so that even an approved-by-mistake action cannot reach production.
+- **Server-side protections** (branch protection, required reviews, push rules) that do not care what the agent believes.
+
+Claude Code supports the hook approach through `PreToolUse` hooks configured in `.claude/settings.json`. The hook receives the pending tool call as JSON on stdin, and exiting with code 2 blocks the call and feeds the stderr message back to the model.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": ".claude/hooks/guard.sh" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+```bash
+#!/usr/bin/env bash
+# .claude/hooks/guard.sh — deterministic guard, independent of conversation state
+set -euo pipefail
+
+cmd=$(jq -r '.tool_input.command // ""')
+
+deny() {
+  echo "Blocked by repository policy: $1" >&2
+  exit 2
+}
+
+case "$cmd" in
+  *"git push"*"main"*|*"git push"*"master"*) deny "direct push to default branch" ;;
+  *"git push"*"--force"*)                    deny "force push" ;;
+  *"curl "*"|"*"sh"*|*"wget "*"|"*"sh"*)     deny "piping remote content to a shell" ;;
+  *"terraform apply"*|*"kubectl delete"*)    deny "infrastructure mutation requires a human terminal" ;;
+esac
+
+exit 0
+```
+
+This script is deliberately blunt. A substring match is not a complete defense, and a determined attacker can obfuscate commands. Its value is that it is evaluated on every call, with no memory, so "approved earlier" has no effect. Pair it with a sandbox or container boundary and short-lived credentials for the layers it cannot see.
+
+## A practical checklist
+
+1. **Inventory what an approval can unlock.** List the actions your agents can take that are hard to reverse: pushes, deploys, database writes, secret access, package publishing.
+2. **Make approvals non-persistent.** Prefer per-call approval for those actions over "always allow this session". If your harness offers scoped allow rules, put them in a committed settings file rather than granting them interactively.
+3. **Enforce at the platform.** Branch protection, required status checks, and CODEOWNERS review work regardless of what the agent thinks it was told. For cloud access, use roles that cannot perform destructive actions at all.
+4. **Treat compaction as a trust boundary.** After a compaction, assume the agent's recollection of permissions is unreliable. For high-risk tasks, prefer shorter sessions with a fresh, explicit task statement over one very long session.
+5. **Log tool calls, not just chat.** If something goes wrong, you want a record of the actual commands executed. OpenTelemetry-based tracing of tool calls is a good fit here.
+6. **Review summaries during incident analysis.** If you need to explain why an agent did something, read the compaction summary. It may contain claims no human ever made.
+
+## Our view
+
+None of this means agent workflows are unsafe to adopt. It means the human-in-the-loop prompt is a usability feature, not a security boundary, and the research gives a concrete reason why. Teams that already treat CI credentials and production access as separate, scoped concerns are in good shape; the agent simply becomes another principal that needs the same discipline.
+
+When we help clients roll out coding agents, we start from the question "what is the worst thing this agent could do with the credentials it holds?" and work backward to the controls. Hooks and settings files are cheap to add and easy to review in a pull request. Start there, then tighten the credentials.
+
+Sources referenced: the CSA research note "When 'Yes' Rewrites the Rules: Coding-Agent Authorization Drift" and the arXiv paper "LLM Agent Authorization Across Context Compaction". Verify specific figures against the primary documents before citing them.

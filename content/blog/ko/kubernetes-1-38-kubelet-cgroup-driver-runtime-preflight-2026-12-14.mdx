@@ -1,0 +1,91 @@
+---
+title: "Kubernetes 1.38 수요일 릴리스 예정: Kubelet cgroup Driver 변경, Node Preflight를 권합니다"
+description: "Kubernetes 1.38은 12월 16일 릴리스 예정입니다. Preview에서 운영상 가장 영향이 큰 변경은 Kubelet이 cgroup Driver를 Container Runtime에서 가져오는 것입니다. Upgrade 전에 Node에서 실행할 수 있는 Preflight를 정리합니다."
+date: "2026-12-14"
+status: "published"
+tags: ["Kubernetes", "DevOps", "Infrastructure", "containerd", "Upgrade"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-kubelet-cgroup-driver-runtime-preflight-2026-12-14"
+---
+
+Kubernetes v1.38은 12월 16일 GA 예정입니다. 앞선 글에서는 릴리스 전에 Feature Gate를 점검하는 방법을 다뤘습니다. 이번 글은 프로젝트의 v1.38 Sneak Peek에 나온 항목 중, Upgrade 당일 팀을 가장 당황하게 만들 가능성이 높다고 판단한 Kubelet의 `cgroupDriver` 설정 하나에 집중합니다.
+
+릴리스는 아직 나오지 않았고 Sneak Peek는 계획된 변경을 설명하는 문서이므로, 세부 사항은 최종 Release Notes에서 확인하십시오. 아래 내용은 공식 Preview의 설명에 근거합니다.
+
+## 무엇이 바뀌는가
+
+기존에는 Kubelet Configuration에 `cgroupDriver`를 지정하고, Container Runtime의 설정(`systemd` 또는 `cgroupfs`)과 일치시켜야 했습니다. 불일치는 Kubelet과 Runtime이 같은 cgroup 계층을 서로 다른 방식으로 관리하게 되어 Node가 불안정해지는 전형적인 원인이었습니다.
+
+Preview에 따르면 1.38은 Kubelet Configuration File의 `cgroupDriver` 필드를 Deprecated 처리합니다. Kubelet은 CRI를 통해 Runtime에게 어떤 Driver를 쓰는지 직접 물어봅니다. 프로젝트의 설명에서 도출되는 실무적 결과는 두 가지입니다.
+
+1. **Kubelet이 시작되기 전에 Runtime이 실행 중이어야 합니다.** Runtime에서 Driver를 가져오지 못하면 Kubelet은 Node를 등록하기 전에 오류와 함께 종료됩니다.
+2. **기존 필드는 기본적으로 거부됩니다.** 임시 Fallback Feature Gate(Preview에서는 `LegacyCgroupDriverFallback`)로 마이그레이션 기간 동안 기존 동작을 유지할 수 있습니다.
+
+systemd 환경에서 비교적 최신 containerd나 CRI-O를 쓰는 대부분의 Cluster는 그대로 동작하며, 설정 필드는 삭제해도 되는 불필요한 항목이 됩니다. 위험은 가장자리에 있습니다. CRI로 Driver를 알려 주지 않는 오래된 Runtime, Custom Node Image, systemd Unit이나 Bootstrap Script의 기동 순서에 대한 암묵적 가정입니다.
+
+## Node Preflight
+
+Node Pool마다 대표 Node 한 대에서, Upgrade 도중이 아니라 사전에 실행하십시오.
+
+```bash
+# 1. 현재 Kubelet 설정은 무엇인가
+grep -nE "cgroupDriver" /var/lib/kubelet/config.yaml || echo "Kubelet 설정에 cgroupDriver 지정 없음"
+
+# 2. Node의 cgroup 버전
+stat -fc %T /sys/fs/cgroup     # "cgroup2fs" = v2, "tmpfs" = v1
+
+# 3. Runtime과 버전
+crictl version
+containerd --version 2>/dev/null
+
+# 4. containerd 설정 (SystemdCgroup = true 이면 systemd Driver)
+containerd config dump 2>/dev/null | grep -n "SystemdCgroup"
+
+# 5. Kubelet이 Runtime 뒤에 기동되도록 순서가 지정되어 있는가
+systemctl show kubelet -p After -p Wants -p Requires | tr ' ' '\n' | grep -E "containerd|crio|cri-o" || \
+  echo "WARNING: Container Runtime에 대한 명시적 기동 순서 없음"
+```
+
+결과는 다음과 같이 해석합니다.
+
+- Kubelet 설정의 `cgroupDriver`와 containerd의 `SystemdCgroup`이 이미 일치한다면 일반적이고 위험이 낮은 경우입니다.
+- 현재 불일치한다면 이미 잠재적 문제가 있는 것입니다. Upgrade가 두 가지 변경을 겹치지 않도록 현재 버전에서 먼저 바로잡으십시오.
+- Kubelet Unit에 Runtime과의 순서 지정이 없다면 추가합니다. Drop-in 파일이면 충분합니다.
+
+```ini
+# /etc/systemd/system/kubelet.service.d/10-after-runtime.conf
+[Unit]
+After=containerd.service
+Wants=containerd.service
+```
+
+CRI-O를 쓴다면 `containerd.service`를 `crio.service`로 바꾸십시오. EKS, GKE, AKS 같은 Managed Node Group은 Provider가 관리하므로, 같은 역할의 작업은 Release Notes를 확인하고 Canary Node Pool에서 시험하는 것입니다.
+
+## 1.38에서 함께 확인할 항목
+
+같은 Preview에는 Cluster 내부보다 CI Script에서 먼저 실패하기 쉬운 작은 제거 항목이 여럿 있습니다.
+
+- **kubectl WebSocket Opt-out 환경 변수.** `KUBECTL_REMOTE_COMMAND_WEBSOCKETS`와 `KUBECTL_PORT_FORWARD_WEBSOCKETS`는 제거될 예정입니다. Pipeline과 개발자의 dotfiles를 검색하십시오.
+
+  ```bash
+  grep -rnE "KUBECTL_(REMOTE_COMMAND|PORT_FORWARD)_WEBSOCKETS" .github ci scripts ~/.zshrc ~/.bashrc 2>/dev/null
+  ```
+
+- **Admission Webhook Metric.** 기존 `_count` 계열은 Deprecated되고 새로운 rejection / fail-open Counter로 대체됩니다. Webhook 동작에 Alert를 걸어 두었다면 Dashboard와 Alert Rule의 이전을 계획하십시오.
+- **kuberc.** kuberc가 Stable로 향하면서 Credential Plugin 허용 목록에서 `command`의 별칭이던 `name`이 사라집니다. 배포 중인 kuberc 파일을 확인하십시오.
+- **제거되는 Feature Gate.** 보도에 따르면 GA되어 Lock된 것을 중심으로 약 20개가 제거됩니다. 제거된 Gate를 Component에 전달하면 기동에 실패할 수 있으므로 Kubelet, API Server, Controller-manager의 Flag를 확인하십시오. 점검용 Script는 이전 글에 있습니다.
+
+kube-proxy IPVS Mode는 Deprecated 상태이며, Preview에 따르면 제거는 이후 릴리스이므로 급하게 대응할 필요는 없습니다.
+
+## 권장 Rollout 순서
+
+1. 릴리스 당일 **최종 Release Notes를 읽고** Preview와 비교합니다. 막판에 바뀐 내용은 명시됩니다.
+2. 위 명령으로 **Node Pool마다 한 대씩 Preflight**를 수행합니다.
+3. Control Plane 이후 **Canary Node Pool을 Upgrade**합니다. Node 등록 시간과 Kubelet Log의 CRI 오류를 지켜봅니다.
+4. **Rollback 계획을 생략하지 않습니다.** Managed Service라면 보통 "이전 버전으로 새 Node Group 생성", Self-managed라면 이전 Kubelet Binary와 설정을 보관해 둡니다.
+5. 업무상 중요한 Workload라면 **첫 Patch 릴리스를 기다립니다.** 릴리스 몇 주 뒤의 .1 버전에서 Production을 옮기는 것은 일반적인 방식이며, 이번 변경은 가장 먼저 도입해야 할 이유가 아닙니다.
+
+## 정리
+
+대부분의 Cluster에서 cgroup Driver 변경은 눈에 띄지 않고, 오히려 함정 하나를 없애 줍니다. 문제가 되는 경우는 오래되었거나 특이한 Runtime, 기동 순서에 대한 암묵적 가정이 있는 환경입니다. Node Pool마다 한 대에서 명령 다섯 개로 Preflight를 하면 Upgrade 당일 이전에 답을 얻을 수 있고, 같은 점검으로 CI Script와 Feature Gate 관련 문제도 걸러낼 수 있습니다.

@@ -1,0 +1,91 @@
+---
+title: "Kubernetes 1.38 Lands Wednesday: The Kubelet cgroup Driver Change Deserves a Node Preflight"
+description: "Kubernetes 1.38 is scheduled for December 16. The most operationally significant change in the preview is that the kubelet will take its cgroup driver from the container runtime. Here is a preflight you can run on nodes before upgrading."
+date: "2026-12-14"
+status: "published"
+tags: ["Kubernetes", "DevOps", "Infrastructure", "containerd", "Upgrade"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-kubelet-cgroup-driver-runtime-preflight-2026-12-14"
+---
+
+Kubernetes v1.38 is scheduled for general availability on December 16. Our earlier post covered auditing feature gates ahead of the release. This one covers a single item from the project's v1.38 sneak-peek post that we think has the highest chance of surprising a team on upgrade day: the kubelet's `cgroupDriver` setting.
+
+The release is not out yet, and the sneak peek describes planned changes, so confirm details against the final release notes. What follows is based on what the official preview says.
+
+## What is changing
+
+Historically, you had to set `cgroupDriver` in the kubelet configuration and make sure it matched the container runtime's setting (`systemd` or `cgroupfs`). A mismatch is a classic cause of unstable nodes, with the kubelet and runtime managing the same cgroup hierarchy in different ways.
+
+According to the preview, 1.38 deprecates the `cgroupDriver` field in the kubelet configuration file. The kubelet is to ask the container runtime, over the CRI, which driver it uses. Two practical consequences follow from the project's own description:
+
+1. **The runtime must be running before the kubelet starts.** If the kubelet cannot get the driver from the runtime, it exits with an error before registering the node.
+2. **The old field is refused by default.** A temporary fallback feature gate (named `LegacyCgroupDriverFallback` in the preview) lets you keep the old behavior while you migrate.
+
+For most clusters using a recent containerd or CRI-O with systemd, this will just work, and the config field becomes dead weight you can delete. The risk lies in the edges: old runtimes that do not report the driver over CRI, custom node images, and boot-order assumptions in systemd units and bootstrap scripts.
+
+## Node preflight
+
+Run this on a representative node from each node pool, before the upgrade rather than during it.
+
+```bash
+# 1. What does the kubelet config say today?
+grep -nE "cgroupDriver" /var/lib/kubelet/config.yaml || echo "cgroupDriver not set in kubelet config"
+
+# 2. Which cgroup version is the node on?
+stat -fc %T /sys/fs/cgroup     # "cgroup2fs" = v2, "tmpfs" = v1
+
+# 3. Runtime and version
+crictl version
+containerd --version 2>/dev/null
+
+# 4. What does containerd use? (SystemdCgroup = true means the systemd driver)
+containerd config dump 2>/dev/null | grep -n "SystemdCgroup"
+
+# 5. Is the kubelet ordered after the runtime?
+systemctl show kubelet -p After -p Wants -p Requires | tr ' ' '\n' | grep -E "containerd|crio|cri-o" || \
+  echo "WARNING: no explicit ordering against the container runtime"
+```
+
+Interpret the output like this:
+
+- If `cgroupDriver` in the kubelet config and `SystemdCgroup` in containerd already agree, you are in the common, low-risk case.
+- If they disagree today, you already have a latent problem. Fix it on the current version first, so the upgrade does not combine two changes.
+- If the kubelet unit has no ordering against the runtime, add it. A drop-in is enough:
+
+```ini
+# /etc/systemd/system/kubelet.service.d/10-after-runtime.conf
+[Unit]
+After=containerd.service
+Wants=containerd.service
+```
+
+Replace `containerd.service` with `crio.service` if that is your runtime. On managed node groups (EKS, GKE, AKS) the provider owns this, so the equivalent step is to read their release notes and test on a canary node pool.
+
+## Other 1.38 items to scan for
+
+The same preview lists several smaller removals that tend to fail in CI scripts rather than in the cluster:
+
+- **kubectl WebSocket opt-out variables.** `KUBECTL_REMOTE_COMMAND_WEBSOCKETS` and `KUBECTL_PORT_FORWARD_WEBSOCKETS` are slated for removal. Search your pipelines and developer dotfiles for them:
+
+  ```bash
+  grep -rnE "KUBECTL_(REMOTE_COMMAND|PORT_FORWARD)_WEBSOCKETS" .github ci scripts ~/.zshrc ~/.bashrc 2>/dev/null
+  ```
+
+- **Admission webhook metrics.** Old `_count` metrics are deprecated in favor of new rejection and fail-open counters. If you alert on webhook behavior, plan to move dashboards and alert rules.
+- **kuberc.** The `name` alias for `command` in credential plugin allowlist entries goes away as kuberc moves toward stable. Check any kuberc files you distribute.
+- **Removed feature gates.** Reports describe around twenty gates being removed, mostly GA and locked ones. Passing a removed gate to a component can stop it from starting, so check your kubelet, API server and controller-manager flags. Our earlier post has a script for that audit.
+
+kube-proxy IPVS mode is deprecated but, per the preview, not removed until a later release, so there is no emergency there.
+
+## Suggested rollout
+
+1. **Read the final release notes** on release day and compare against the preview. Anything that changed late will be called out.
+2. **Preflight one node per pool** with the commands above.
+3. **Upgrade a canary node pool** after the control plane. Watch node registration time and kubelet logs for CRI errors.
+4. **Do not skip the rollback plan.** For managed services this is usually "create a new node group on the previous version"; for self-managed clusters, keep the previous kubelet binary and config on hand.
+5. **Wait for the first patch release** if you run business-critical workloads. A .1 release a few weeks in is a normal time to move production, and nothing about this change requires being first.
+
+## Summary
+
+For most clusters, the cgroup driver change will be invisible and will remove a footgun. The cases that break are ones with old or unusual runtimes and boot-order assumptions. A five-command preflight on one node per pool answers the question before upgrade day, and the same pass catches the smaller CI-script and feature-gate issues.
