@@ -1,0 +1,91 @@
+---
+title: "Kubernetes 1.38 は水曜日にリリース予定：kubelet の cgroup driver 変更はノードの事前チェックを"
+description: "Kubernetes 1.38 は12月16日にリリース予定です。プレビューで運用上もっとも影響が大きいのは、kubelet が cgroup driver をコンテナランタイムから取得するようになる変更です。アップグレード前にノードで実行できる事前チェックをまとめます。"
+date: "2026-12-14"
+status: "published"
+tags: ["Kubernetes", "DevOps", "インフラ", "containerd", "アップグレード"]
+thumbnail: ""
+author: "webhani"
+slug: "kubernetes-1-38-kubelet-cgroup-driver-runtime-preflight-2026-12-14"
+---
+
+Kubernetes v1.38 は12月16日に GA 予定です。以前の記事ではリリース前に feature gate を点検する方法を扱いました。今回は、プロジェクトの v1.38 sneak peek で触れられている項目のうち、アップグレード当日にもっとも想定外の事態を招きやすいと考える kubelet の `cgroupDriver` 設定に絞ります。
+
+リリースはまだ出ておらず、sneak peek は計画段階の変更を述べたものです。詳細は最終版のリリースノートで確認してください。以下は公式プレビューの記述に基づいています。
+
+## 何が変わるのか
+
+従来は、kubelet の設定ファイルで `cgroupDriver` を指定し、コンテナランタイム側の設定（`systemd` か `cgroupfs`）と一致させる必要がありました。不一致は、kubelet とランタイムが同じ cgroup 階層を別々の方法で管理してしまうため、ノードが不安定になる典型的な原因でした。
+
+プレビューによると、1.38 では kubelet 設定ファイルの `cgroupDriver` フィールドが非推奨になります。kubelet は CRI 経由でランタイムに、どのドライバーを使っているかを問い合わせます。プロジェクトの説明から、実務上の帰結は2つです。
+
+1. **kubelet の起動前にランタイムが動いている必要がある。** ランタイムからドライバーを取得できないと、kubelet はノード登録の前にエラーで終了します。
+2. **旧フィールドはデフォルトで拒否される。** 移行期間用の一時的な fallback feature gate（プレビューでは `LegacyCgroupDriverFallback`）で従来の挙動を維持できます。
+
+systemd 環境で比較的新しい containerd や CRI-O を使うほとんどのクラスターでは、そのまま動作し、設定フィールドは削除してよい不要な項目になります。リスクは端にあります。CRI でドライバーを返さない古いランタイム、カスタムのノードイメージ、systemd ユニットやブートストラップスクリプトの起動順序に関する前提です。
+
+## ノードの事前チェック
+
+ノードプールごとに代表的な1台で、アップグレード中ではなく事前に実行してください。
+
+```bash
+# 1. 現在の kubelet 設定は何か
+grep -nE "cgroupDriver" /var/lib/kubelet/config.yaml || echo "kubelet 設定に cgroupDriver の指定なし"
+
+# 2. ノードの cgroup バージョン
+stat -fc %T /sys/fs/cgroup     # "cgroup2fs" = v2, "tmpfs" = v1
+
+# 3. ランタイムとバージョン
+crictl version
+containerd --version 2>/dev/null
+
+# 4. containerd の設定（SystemdCgroup = true なら systemd ドライバー）
+containerd config dump 2>/dev/null | grep -n "SystemdCgroup"
+
+# 5. kubelet はランタイムの後に起動する順序になっているか
+systemctl show kubelet -p After -p Wants -p Requires | tr ' ' '\n' | grep -E "containerd|crio|cri-o" || \
+  echo "WARNING: コンテナランタイムとの明示的な起動順序なし"
+```
+
+結果の読み方は次の通りです。
+
+- kubelet 設定の `cgroupDriver` と containerd の `SystemdCgroup` がすでに一致していれば、一般的でリスクの低いケースです。
+- 現時点で不一致なら、すでに潜在的な問題があります。アップグレードで2つの変更が重ならないよう、まず現行バージョンで解消してください。
+- kubelet ユニットにランタイムとの順序指定がなければ追加します。drop-in で十分です。
+
+```ini
+# /etc/systemd/system/kubelet.service.d/10-after-runtime.conf
+[Unit]
+After=containerd.service
+Wants=containerd.service
+```
+
+CRI-O を使っているなら `containerd.service` を `crio.service` に置き換えてください。EKS、GKE、AKS などのマネージドノードグループではプロバイダーが管理するため、同等の対応は、リリースノートを確認してカナリアのノードプールで試すことです。
+
+## 1.38 のほかに確認したい項目
+
+同じプレビューには、クラスター内よりも CI スクリプトで失敗しやすい小さな削除項目が複数あります。
+
+- **kubectl の WebSocket オプトアウト用環境変数。** `KUBECTL_REMOTE_COMMAND_WEBSOCKETS` と `KUBECTL_PORT_FORWARD_WEBSOCKETS` は削除予定です。パイプラインや開発者の dotfiles を検索してください。
+
+  ```bash
+  grep -rnE "KUBECTL_(REMOTE_COMMAND|PORT_FORWARD)_WEBSOCKETS" .github ci scripts ~/.zshrc ~/.bashrc 2>/dev/null
+  ```
+
+- **Admission webhook のメトリクス。** 従来の `_count` 系は非推奨となり、新しい rejection / fail-open カウンターに置き換わります。webhook の挙動をアラート対象にしている場合は、ダッシュボードとアラートルールの移行を計画してください。
+- **kuberc。** kuberc の stable 化に伴い、credential plugin の許可リストで `command` の別名として使えた `name` が廃止されます。配布している kuberc ファイルを確認してください。
+- **削除される feature gate。** 報道では、GA 済みでロックされたものを中心に約20個が削除されるとされています。削除済みの gate をコンポーネントに渡すと起動しない場合があるため、kubelet、API server、controller-manager のフラグを確認してください。点検用スクリプトは以前の記事にあります。
+
+kube-proxy の IPVS モードは非推奨ですが、プレビューによれば削除は後のリリースなので、緊急対応は不要です。
+
+## 推奨するロールアウト手順
+
+1. リリース当日に**最終版のリリースノートを読み**、プレビューと比較する。直前の変更は明記されます。
+2. 上記コマンドで**ノードプールごとに1台を事前チェック**する。
+3. コントロールプレーンの後に**カナリアのノードプールをアップグレード**する。ノード登録にかかる時間と、kubelet ログの CRI エラーを確認します。
+4. **ロールバック計画を省かない。** マネージドサービスなら通常「前バージョンで新しいノードグループを作る」、セルフマネージドなら以前の kubelet バイナリと設定を手元に残します。
+5. 業務上重要なワークロードなら**最初のパッチリリースを待つ**。リリースから数週間後の .1 で本番に移すのは普通の進め方で、今回の変更は最初に採用することを求めていません。
+
+## まとめ
+
+ほとんどのクラスターでは、cgroup driver の変更は目に見えず、むしろ落とし穴を1つ減らします。問題になるのは、古い・特殊なランタイムや、起動順序への暗黙の前提があるケースです。ノードプールごとに1台、5つのコマンドで事前チェックすれば、アップグレード当日より前に答えが得られます。同じ確認で、CI スクリプトや feature gate の細かな問題も拾えます。

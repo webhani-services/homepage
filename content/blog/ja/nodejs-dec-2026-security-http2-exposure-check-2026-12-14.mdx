@@ -1,0 +1,103 @@
+---
+title: "Node.js 2026年12月セキュリティリリース：自社サービスが本当に影響を受けるかを見極める"
+description: "12月9日に公開された Node.js 26.15.0・24.24.0・22.24.0 は、HTTP/2 と TLS を中心とした修正です。10分で影響の有無を判断し、安全にパッチを展開する手順をまとめます。"
+date: "2026-12-14"
+status: "published"
+tags: ["Node.js", "セキュリティ", "HTTP/2", "DevOps", "Docker"]
+thumbnail: ""
+author: "webhani"
+slug: "nodejs-dec-2026-security-http2-exposure-check-2026-12-14"
+---
+
+Node.js は12月9日にセキュリティリリース（26.15.0、24.24.0、22.24.0）を公開しました。Patchstack や Upwind など複数のサードパーティ記事では、修正は17件、うち4件が High と数えられており、その多くが HTTP/2 と TLS 周辺です。ただし、記事ごとに CVE 番号や深刻度の記載が食い違っています。正確な ID は、本記事を含む要約ではなく、Node.js の公式アドバイザリで確認してください。
+
+確度高く言えるのは問題の「形」で、その形が対応の優先順位を決めます。11月に続き、3週間で2度目の HTTP/2 中心のリリースです。毎回慌てるのではなく、繰り返し使える確認手順を用意しておく価値があります。
+
+## 影響の有無は Node のバージョンだけでは決まらない
+
+要約記事が伝える High の中心は、`http2` のストリーム処理における use-after-free です。サーバーが `stream.respondWithFD()` を呼んでいて、ファイル読み込み待ちの間にクライアントがストリームをリセットすると到達します。結果は通常プロセスのクラッシュ、つまり DoS です。ほかの HTTP/2 修正は、GOAWAY 後に残るセッションやメモリ上限の回避など、リソース枯渇に関するものです。
+
+判断の軸は **「信頼できないクライアントからの HTTP/2 接続を Node 自身が終端しているか」** です。
+
+- **Node の手前に HTTP/1.1 で話すリバースプロキシや CDN がある場合**（nginx、ALB、CloudFront、Vercel のエッジなど）：攻撃者の HTTP/2 フレームは Node の HTTP/2 実装に届きません。HTTP/2 関連の項目には概ね該当しませんが、パッチは適用してください。
+- **Node が HTTP/2 を直接終端している場合**（`http2.createSecureServer`、`@grpc/grpc-js` ベースの gRPC サーバー、一部の内部サービスメッシュ）：攻撃対象になり得ます。優先的に対応します。
+- **Node が第三者サーバーへの HTTP/2 クライアントの場合**：脅威モデルが異なります。一部の TLS 関連項目には関係しますが、上記のクラッシュとは別です。
+
+Next.js や Express のアプリは前者が多く、gRPC や内部 API サービスは後者が多い傾向です。
+
+## 10分でできるトリアージ
+
+まず実際に動いているものを確認します。コンテナは、リポジトリの記述とずれていることがよくあります。
+
+```bash
+# 各環境で何が動いているか
+kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"\t"}{range .spec.containers[*]}{.image}{" "}{end}{"\n"}{end}' \
+  | grep -i node | sort | uniq -c | sort -rn | head -20
+
+# 特定コンテナ内
+docker exec <container> node -p "process.version + ' / openssl ' + process.versions.openssl"
+```
+
+次に、HTTP/2 の直接利用と、アドバイザリ要約で触れられている API をコード内で検索します。
+
+```bash
+# HTTP/2 を自前で終端しているサービスはあるか
+grep -rnE "http2\.(createSecureServer|createServer)|require\(['\"]node:?http2['\"]\)|from ['\"]node:?http2['\"]" \
+  --include='*.ts' --include='*.js' --include='*.mjs' src services packages 2>/dev/null
+
+# respondWithFD を使っているか
+grep -rn "respondWithFD" --include='*.ts' --include='*.js' --include='*.mjs' src services packages 2>/dev/null
+
+# gRPC サーバーも内部では http2 を使う
+grep -rn "@grpc/grpc-js" package.json */package.json 2>/dev/null
+```
+
+`node_modules` 内のコードがこれらの API を呼ぶ場合もあるため、自社コードの grep が空でも「証拠」にはなっても「証明」にはなりません。除外できなければ、影響ありとして扱ってください。
+
+サービス名、Node のメジャー、HTTP/2 を直接終端するか、インターネットに公開されているか、の表を作り、「終端あり／公開あり」の行から対応します。
+
+## パッチの展開
+
+移行先は、使用中のラインに応じて 22.24.0、24.24.0、26.15.0 です。今回はメジャーを変えずに上げてください。緊急パッチと同時にメジャーを変えると、障害の原因を切り分けにくくなります。
+
+Docker ベースのサービスでは、再現性のためにパッチバージョンを固定し、古いベースレイヤーが残らないようキャッシュを無効にして再ビルドします。
+
+```dockerfile
+# パッチバージョンを明示的に固定し、意図して更新する
+FROM node:24.24.0-bookworm-slim AS runtime
+```
+
+```bash
+docker build --pull --no-cache -t myapp:node-24.24.0 .
+docker run --rm myapp:node-24.24.0 node -p process.version
+```
+
+CI では `actions/setup-node` に `node-version: '24.24.0'` を指定するか、`.nvmrc` / `.node-version` を使います。CI、ローカル開発、Dockerfile で同じファイルを参照すれば、「CI だけ更新されて本番は古い」という典型的なずれを防げます。
+
+デプロイ後は、想定ではなく確認を行います。
+
+```bash
+# 本番で稼働中のバージョンを Pod ごとに確認
+kubectl exec deploy/myapp -- node -p process.version
+```
+
+## パッチ適用までの暫定対策
+
+HTTP/2 を終端するサービスを今日中に更新できない場合は、次の対策があります。
+
+- そのサービスが HTTP/2 をエンドツーエンドで必要としないなら、Node に対して HTTP/1.1 にダウングレードするプロキシを前段に置く。
+- 信頼できないクライアント向けに `respondWithFD()` を呼ぶコードパスを無効化する。
+- ロードバランサーで接続数・ストリーム数の上限を設定し、プロセス再起動をアラート対象にする。HTTP/2 のスタックを伴うクラッシュが連続することが、注視すべき兆候です。
+
+これらはリスクを下げるだけで、パッチの代わりにはなりません。
+
+## 仕組みとして整えておきたいこと
+
+- **Node.js のセキュリティアナウンスを購読**し、対応責任者を決める。プロジェクトは数日前にリリースを予告するため、展開準備の時間が取れます。
+- **サービスごとの Node バージョンを台帳化**する。上記のトリアージが調査ではなくクエリで済む状態にします。
+- **実際のプロトコル構成でテスト**する。HTTP/2 で話す設計のサービスには、それを通す統合テストを用意し、アップグレードの不具合を本番ではなく CI で発見します。
+- **サポート期限を追う。** サポート対象のラインにいることが、こうしたパッチを受け取る前提条件です。
+
+## まとめ
+
+運用中の3ライン全てにパッチを適用しつつ、順序は「影響を受けるか」で決めます。HTTP/2 を自前で終端するサービスが最優先で、HTTP/1.1 のプロキシ配下のサービスは通常のサイクルで続きます。CVE 番号と深刻度は、要約記事ごとに差があるため、Node.js の公式アドバイザリで確認してください。
