@@ -1,0 +1,91 @@
+---
+title: "Node.js November 2026 Security Release: A Practical Upgrade Path for HTTPS and HTTP/2 Services"
+description: "Node.js 22.23.5, 24.22.3 and 26.13.1 fix 16 CVEs, led by a TLS memory exposure bug and an HTTP/2 crash. How to find out whether you are exposed, and how to roll the patch out safely."
+date: "2026-11-22"
+status: "published"
+tags: ["Node.js", "Security", "TLS", "HTTP/2", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "nodejs-nov-2026-security-https-tls-http2-upgrade-2026-11-22"
+---
+
+The Node.js project published coordinated security releases on November 11, 2026: 26.13.1, 24.22.3 and 22.23.5. Third-party coverage counts 16 CVEs (7 high, 6 medium, 3 low), most of them around HTTP/2 and TLS. As of the reports we read, none were listed in CISA's Known Exploited Vulnerabilities catalog.
+
+We could not reach the official advisory when researching this, so details below come from secondary reporting. Read the advisory at nodejs.org before you finalize anything, particularly the low-severity items, where sources disagree.
+
+## The two issues that matter most
+
+**CVE-2026-123864 (high).** Reported as a re-entrancy bug in the HTTPS server: a zero-length TLS write made from inside the HTTP parser's body callback makes Node decrypt the next TLS record too early, which can lead to a use-after-free and exposure of memory belonging to other connections. One write-up says the practical trigger needs a handler that calls `res.flushHeaders()` before the request body is complete and then `res.end()` with data, on a route that echoes or stores request bodies. Plain `node:http` without TLS is reported as unaffected.
+
+**CVE-2026-123863 (high).** An HTTP/2 issue that lets an unauthenticated client crash the process. For a single-process service without supervision, that is an availability problem you can reproduce from the internet.
+
+## Step 1: Find out what you actually run
+
+Most teams do not know which Node version is in each image. Check the running processes rather than `package.json`.
+
+```bash
+# Inside a container or on a host
+node -p "process.version"
+
+# Across Kubernetes workloads (adjust the label selector)
+kubectl get pods -l app.kubernetes.io/part-of=web -o name | while read p; do
+  echo -n "$p: "
+  kubectl exec "$p" -- node -p "process.version" 2>/dev/null
+done
+```
+
+Anything below 22.23.5, 24.22.3 or 26.13.1 on its respective line needs the update. Node 20 is already past end of life, so there is no patch for it; this release is another reason to finish that migration.
+
+## Step 2: Decide where TLS terminates
+
+The most serious bug sits in Node's own HTTPS server. If a load balancer or reverse proxy (ALB, nginx, Cloudflare) terminates TLS and talks plain HTTP to Node, the TLS memory-exposure path is not in play. HTTP/2 exposure is different: if the proxy forwards HTTP/2 to Node, or Node serves HTTP/2 directly, the crash issue applies.
+
+A quick grep tells you which services terminate TLS themselves:
+
+```bash
+grep -RInE "https\.createServer|http2\.create(Secure)?Server|createSecureServer" src/ --include=*.ts --include=*.js
+```
+
+Frameworks hide this. Fastify's `https` option, Express behind `https.createServer(app)`, and Next.js custom servers all go through the same code path, so a negative grep on application code is not proof.
+
+## Step 3: Roll out like any runtime change
+
+A runtime patch release is low-risk but not zero-risk. Our approach:
+
+1. Bump the base image tag (pin the patch version, not just the major).
+2. Run the existing test suite plus one TLS smoke test against the built image.
+3. Deploy to staging, then a canary slice of production, watching error rate and memory.
+4. Restart everything. A patched binary on disk does nothing for a process that is still running the old one.
+
+```dockerfile
+# Pin the patch release explicitly
+FROM node:24.22.3-bookworm-slim AS runtime
+```
+
+A minimal smoke test for an HTTPS service:
+
+```ts
+import { request } from "node:https";
+
+request({ host: "staging.example.com", path: "/healthz", method: "GET" }, (res) => {
+  console.log(res.statusCode, process.version);
+  res.resume();
+}).end();
+```
+
+This verifies the handshake and routing still work after the upgrade; it is not an exploit check, and we do not recommend probing production for the vulnerability itself.
+
+## If you cannot patch today
+
+Reduce exposure in the meantime:
+
+- Terminate TLS at a proxy so the Node HTTPS path is not reachable from the internet.
+- Disable HTTP/2 upstream to Node if you do not need it.
+- Make sure a supervisor (Kubernetes, systemd, PM2) restarts crashed processes, and that you run more than one replica.
+- Rotate TLS private keys if you have any reason to believe memory was exposed on an internet-facing HTTPS server. This is a judgment call; there are no public reports of exploitation, but key rotation is cheap compared with doubt.
+
+## Our take
+
+None of this is dramatic, and that is the point. The risk in releases like this is rarely the bug; it is that nobody can say which version is running where. If answering "are we on 24.22.3?" takes more than a few minutes, fix that inventory problem first. It pays back on every future advisory.
+
+We also recommend keeping a standing rule: runtime patch releases flow through CI automatically (Renovate or Dependabot on the Dockerfile), and only major changes need a human decision.

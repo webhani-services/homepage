@@ -1,0 +1,109 @@
+---
+title: "2026 年の Prometheus と OpenTelemetry:相互運用性調査から読み解く、無理のない併用設計"
+description: "OpenTelemetry プロジェクトの 2026 年調査では、Prometheus との相互運用性は改善したものの解決はしていません。Exporter と OTLP の併用、名前変換、二重計装の回避まで実践的に整理します。"
+date: "2026-12-01"
+status: "published"
+tags: ["Prometheus", "OpenTelemetry", "モニタリング", "オブザーバビリティ", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "prometheus-opentelemetry-interop-survey-2026-practical-setup-2026-12"
+---
+
+OpenTelemetry プロジェクトが、Prometheus と OpenTelemetry の相互運用性に関する 2026 年の調査結果を公開しました。注目点は 2 つあります。調査によると、使いやすさの平均評価は 2024 年の 3.1 から 3.6 に上昇し、「両者を組み合わせるのは難しい」と答えた割合は 29% から 10% に低下しました。一方で、最も多かった回答は「簡単でも難しくもない」で、併用が当たり前という状況も変わっていません。回答者の半数近くがインフラメトリクスで Prometheus 形式と OTel 形式の計装を混在させ、アプリケーションメトリクスでも約 30% が混在させています。インフラ側の取得方法は Prometheus Exporter が 72% で最多、OTel Receiver が 57% でした。
+
+要するに、以前よりうまく動くようになったものの、多くのチームは長期間にわたり両方を使い続けることになります。そのため、意図を持って併用を設計する方法をまとめます。
+
+## 役割分担を決める
+
+混在環境でよく起きるのは、同じシグナルを二重に収集したり、二通りの名前で扱ったりする問題です。多くのチームで機能する単純な分担は次のとおりです。
+
+- **インフラやサードパーティ製品**(ノード、DB、ブローカー):Prometheus Exporter とスクレイプを継続する。成熟していて情報も豊富です。
+- **新規サービスのアプリケーションメトリクスとトレース**:OpenTelemetry SDK で計装し、OTLP で送る。
+- **メトリクスの保存先は 1 つ**:Prometheus 互換のストレージにまとめ、ダッシュボードとアラートの参照先を一本化する。
+
+この分担は文書にしておいてください。「メトリクスが重複した」という問題の多くは、複数のチームが同じサービスについて別々の選択をしたことが原因です。
+
+## Prometheus で OTLP を受け取る
+
+Prometheus 3.x では、レシーバーを有効にすれば HTTP 経由で OTLP を受け付けられます。
+
+```bash
+prometheus \
+  --config.file=prometheus.yml \
+  --web.enable-otlp-receiver
+```
+
+アプリケーションは `/api/v1/otlp/v1/metrics` にエクスポートします。あるいは OpenTelemetry Collector を経由させ、バッチ処理、リソース属性、ファンアウトを任せる構成もあります。
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+      http:
+
+processors:
+  batch: {}
+  resource/env:
+    attributes:
+      - key: deployment.environment
+        value: production
+        action: upsert
+
+exporters:
+  otlphttp/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [resource/env, batch]
+      exporters: [otlphttp/prometheus]
+```
+
+単一サービスを超える規模では、間に Collector を置くのが webhani の標準です。名前の変更、除外、属性の付与を一か所で行えるためです。
+
+## 名前とラベルには摩擦が残っている
+
+両者のデータモデルは異なり、調査で残課題とされた点もここにあります。
+
+- OTel のメトリクス名はドット区切り(`http.server.request.duration`)ですが、Prometheus は従来アンダースコアと単位・種別のサフィックス(`_seconds`、`_total`)を使ってきました。
+- リソース属性(`service.name`、`k8s.namespace.name` など)は、既定ではラベルになりません。選んで昇格させない限り、`target_info` を通じて参照することになります。
+- 新しい Prometheus には、OTLP の名前変換方式(UTF-8 の名前を保持するものを含む)を設定する機能があります。既定値やオプション名はバージョンによって変わっているため、利用中のバージョンのドキュメントを確認してください。
+
+クエリで実際に使う属性だけを昇格させます。
+
+```yaml
+otlp:
+  promote_resource_attributes:
+    - service.name
+    - service.namespace
+    - deployment.environment
+    - k8s.namespace.name
+```
+
+すべてを昇格させるとカーディナリティとコストが膨らみます。まずは 5 個以下から始めてください。
+
+## 二重計装を避ける
+
+あるサービスに自動計装エージェントと Prometheus クライアントライブラリの両方が入っていると、わずかに食い違う 2 つのリクエストレート系列ができます。サービスごとにどちらか一方を選び、もう一方は無効化します。レビューでは「このサービスの HTTP リクエスト時間を出しているのはどのライブラリか」と確認し、答えがちょうど 1 つであることを確かめます。
+
+## アラートとダッシュボード
+
+`http_server_duration_seconds_bucket` のようなメトリクス名で書いたアラートルールは、名前変換方式を変えると、エラーも出さずに効かなくなります。命名を変える前にルールとダッシュボードを grep し、片方をもう片方の別名にする recording rule を使って、1 リリースサイクルのあいだ新旧の名前を並行して運用してください。
+
+## 移行の進め方
+
+1. 現状のデータ源(Exporter、クライアントライブラリ、OTel SDK)を棚卸しする。
+2. 上記の分担に沿って、シグナルごとの担当を決める。
+3. Collector を導入し、重要度の低いサービス 1 つを OTLP で送る。
+4. 旧構成とシリーズ・ダッシュボードを比較する。
+5. 命名とラベル昇格を調整し、サービスごとに繰り返す。
+6. 進めながら重複した計装を廃止する。
+
+## webhani の見方
+
+この調査結果は、クライアント環境で目にする状況とも一致します。相互運用性はもはや導入の障害ではなく、計画なしの混在が問題になっています。併用のコストは主に命名、カーディナリティ、責任分界にあり、技術ではなく意思決定の問題です。一度決めて文書化すれば、2 つのエコシステムは問題なく共存できます。
+
+Prometheus、Grafana、OpenTelemetry を組み合わせた可観測性基盤の設計は、webhani がご支援しています。現在の構成のレビューをご希望の場合はご連絡ください。

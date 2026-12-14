@@ -1,0 +1,89 @@
+---
+title: "Kafka 4.3.2 Fixes Two Tiered Storage Data-Loss Bugs: Check Whether You Are Exposed"
+description: "Apache Kafka 4.3.2 fixes two potential data-loss issues in tiered storage: size-based retention after a leader election, and time index truncation after a restart. How to find affected topics and plan the upgrade."
+date: "2026-11-23"
+status: "published"
+tags: ["Kafka", "Queuing", "Data Streaming", "Operations", "Upgrade Planning"]
+thumbnail: ""
+author: "webhani"
+slug: "kafka-4-3-2-tiered-storage-data-loss-fixes-upgrade-2026-11"
+---
+
+Apache Kafka 4.3.2 was announced on October 23, 2026, with fixes for roughly 60 issues since 4.3.1. Two of them are potential data-loss bugs in tiered storage, and those are the reason to read the release notes before the next maintenance window. If you run Kafka 4.3 with tiered storage enabled on any topic, this is a release to prioritize.
+
+The details below come from the official 4.3.2 announcement and release notes; check the linked JIRA tickets for the precise conditions.
+
+## The two issues
+
+**Size-based retention after a leader election (KAFKA-20732).** Per the announcement, size-based retention could delete data that was still inside its retention window, from both the local and remote tiers, after a leader election. The release notes tie one trigger to the highest offset in remote storage being unset (`-1`), tracked in KAFKA-20746. In practice that is the state of a partition that has not yet had its offset established after a leadership change, so the risk is concentrated around failover.
+
+**Time index truncation on restart (KAFKA-20979).** A broker restart could truncate the time index, which then led time-based retention to delete segments that were still within retention.
+
+Both have the same shape: a routine operation (failover, restart) leaves metadata in a state where a retention task makes the wrong deletion decision. That is why they are worth taking seriously even if you have not seen symptoms. Data loss in retention logic is silent until a consumer asks for an offset that no longer exists.
+
+Do not treat this as a reason to disable tiered storage. Tiered storage remains a sensible way to cut broker disk cost, but it adds retention logic that runs across two tiers, so patch releases of this kind deserve a faster path to production than usual.
+
+## Step 1: find out whether you use tiered storage
+
+Tiered storage is enabled per topic and requires a remote storage manager on the brokers. List which topics have it:
+
+```bash
+# Topics with remote storage enabled
+kafka-topics.sh --bootstrap-server broker:9092 --list | while read t; do
+  kafka-configs.sh --bootstrap-server broker:9092 \
+    --entity-type topics --entity-name "$t" --describe \
+    | grep -q 'remote.storage.enable=true' && echo "$t"
+done
+```
+
+For each of those, record the retention settings, since the size-based path is the one in KAFKA-20732:
+
+```bash
+kafka-configs.sh --bootstrap-server broker:9092 \
+  --entity-type topics --entity-name orders --describe
+# look at: retention.bytes, retention.ms, local.retention.bytes, local.retention.ms
+```
+
+Topics with `retention.bytes` set deserve the most attention for the size-based issue. Topics relying only on `retention.ms` are mainly relevant to the restart-related index issue.
+
+## Step 2: confirm your current version
+
+```bash
+kafka-broker-api-versions.sh --bootstrap-server broker:9092 | head -1
+# or check the broker image / package version in your deployment
+```
+
+If you are on 4.3.0 or 4.3.1 with tiered topics, plan the move to 4.3.2. If you are on an earlier line, check the upgrade guide for that line rather than assuming the fix is backported.
+
+## Step 3: roll out carefully
+
+A patch upgrade within the same minor line is normally a rolling restart, but a restart is exactly one of the triggers for the second bug, so be deliberate:
+
+1. Upgrade a non-critical cluster first and run a leader-election drill on a tiered topic (for example, restart one broker) while consumers read from old offsets.
+2. In production, restart one broker at a time and wait for under-replicated partitions to return to zero before moving on.
+3. Prefer a controlled order: upgrade the binaries first, restart brokers, and avoid compounding the change with configuration edits.
+4. Keep a rollback plan, but note that a rollback restarts brokers again.
+
+## Step 4: add a check that would have caught this
+
+Whatever your version, a cheap invariant is worth monitoring: the earliest offset of a tiered topic should not move forward faster than retention says it should.
+
+```bash
+kafka-get-offsets.sh --bootstrap-server broker:9092 \
+  --topic orders --time earliest
+```
+
+Record this per partition periodically (a scheduled job writing to your metrics system is enough) and alert when the earliest offset jumps without a matching retention expiry. This turns silent retention loss into a visible discontinuity. If you use Prometheus and Grafana, export it as a gauge per topic and partition.
+
+For consumers that must never skip data, also alert on offset-out-of-range resets, and set `auto.offset.reset=none` where your design prefers an explicit failure to a silent jump to the earliest or latest offset.
+
+## Other items in the release
+
+The release also updates dependencies to address published CVEs (the announcement lists jackson-databind, lz4-java, log4j and jetty) and includes Kafka Streams fixes. Even if you do not use tiered storage, those make 4.3.2 a worthwhile routine upgrade.
+
+## Summary
+
+- If you run Kafka 4.3.x with tiered storage, move to 4.3.2.
+- Identify tiered topics and note which use size-based retention.
+- Rehearse a broker restart on a tiered topic before and after the upgrade.
+- Monitor earliest offsets so unexpected deletions show up as an alert, not as a consumer incident weeks later.

@@ -1,0 +1,124 @@
+---
+title: "Go 1.27 の goroutineleak プロファイルで本番の goroutine リークを特定する"
+description: "Go 1.27 の goroutineleak プロファイルが通常の goroutine プロファイルとどう違うのか、稼働中サービスからの取得方法、検出できるリークのパターンを解説します。"
+date: "2026-12-01"
+status: "published"
+tags: ["Go", "デバッグ", "パフォーマンス", "オブザーバビリティ", "バックエンド"]
+thumbnail: ""
+author: "webhani"
+slug: "go-1-27-goroutine-leak-profile-production-debugging-2026-12"
+---
+
+goroutine のリークは、Go のサービスをじわじわと劣化させる原因の一つです。メモリが少しずつ増え、goroutine 数がベースラインに戻らなくなりますが、リークした goroutine は実行中ではなくブロック中なので、CPU プロファイルには何も現れません。Go 1.26 で `goroutineleak` プロファイルが実験機能として導入され、リリースノートでは Go 1.27 でデフォルト有効化を目指すとされていました。Go 公式ブログでは 1.27 の機能として紹介されています。お使いのツールチェーンでの正確な扱いはリリースノートで確認してください。
+
+この記事では、取得方法、読み方、そしてデバッグの流れの中での位置づけを紹介します。
+
+## 通常の goroutine プロファイルでは足りない理由
+
+標準の `goroutine` プロファイルは、現在存在する**すべて**の goroutine のスタックを列挙します。忙しいサービスでは数千件になり、そのほとんどは正常です。どれが怪しいのかは、人間が推測するしかありません。
+
+リークプロファイルはもっと絞り込まれています。ランタイムが「これ以上進めない」と判断した goroutine、たとえば誰からも到達できないチャネルやロックで待っているものだけを報告します。「どれが怪しいか」ではなく「永久に止まっているのはこれ」という形に変わります。
+
+## 典型的なリーク
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+func fetch(ctx context.Context) (string, error) {
+	result := make(chan string) // バッファなし
+
+	go func() {
+		time.Sleep(2 * time.Second) // 遅い上流を模擬
+		result <- "data"            // 受信側がいなければ永久にブロック
+	}()
+
+	select {
+	case v := <-result:
+		return v, nil
+	case <-ctx.Done():
+		return "", ctx.Err() // ここで return するため、上の goroutine は取り残される
+	}
+}
+
+func main() {
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_, err := fetch(ctx)
+		cancel()
+		fmt.Println(i, err)
+	}
+	time.Sleep(3 * time.Second)
+}
+```
+
+タイムアウトするたびに、`result <- "data"` で永久にブロックする goroutine が残ります。受信側がすでに return しているためです。修正はバッファ付きチャネルにして、送信が完了できるようにすることです。
+
+```go
+result := make(chan string, 1)
+```
+
+## プロファイルの取得
+
+すでに `net/http/pprof` を公開しているサービスなら、`/debug/pprof/goroutineleak` で取得できます。
+
+```bash
+curl -s http://localhost:6060/debug/pprof/goroutineleak -o leak.pb.gz
+go tool pprof -top leak.pb.gz
+```
+
+コードから取得する場合(テストや診断用エンドポイントなど)は次のようにします。
+
+```go
+import (
+	"os"
+	"runtime"
+	"runtime/pprof"
+)
+
+func dumpLeaks() {
+	runtime.GC() // ブロック中の goroutine を分類する機会をランタイムに与える
+	if p := pprof.Lookup("goroutineleak"); p != nil {
+		p.WriteTo(os.Stdout, 2)
+	}
+}
+```
+
+`Lookup` が nil を返す場合を考慮しておくと、実験フラグが必要なツールチェーンでも診断コードがパニックしません。
+
+## リークが生まれやすい箇所
+
+コードレビューで探す価値があるパターンです。
+
+- **バッファなしの結果チャネル**:受信側にタイムアウトやキャンセルの経路がある(上の例)。
+- **閉じられないチャネルを `range` するワーカー**:送信側がすでに終了している。
+- **`sync.WaitGroup` や mutex の誤用**:早期 return の経路で `Done` や `Unlock` が抜ける。
+- **キャンセルのない fan-out**:1 件の失敗で早期に return し、残りのワーカーが送信でブロックする。
+- **停止・購読解除されない Ticker やサブスクリプション**。
+
+`errgroup` と派生 context を使い、送信側には必ずバッファか `ctx.Done()` の `select` を持たせれば、大半は防げます。
+
+## 実践的な手順
+
+1. pprof は社内向けポートだけで公開する。公開リスナーには載せない。
+2. ダッシュボードに goroutine 数を追加し、固定値ではなく「持続的な増加傾向」でアラートする。
+3. 傾向が出たらリークプロファイルを取得し、しばらくしてからもう一度取得して比較する。
+4. スタックの先頭位置でグルーピングする。件数が増え続ける 1 か所がリークの本体。
+5. 該当コードパスを実行し、終了後にリークプロファイルが空であることを確認する回帰テストを追加する。
+
+## 留意点
+
+- このプロファイルは、ランタイムが「到達不能」と証明できたものを報告します。別の場所から参照されているものを待っている goroutine は、リークプロファイルでは検出されない可能性があり、その場合は通常の goroutine プロファイルが引き続き有用です。
+- 出力は手がかりとして扱い、コードで必ず裏付けを取ってください。
+- プロファイル取得にはコストがかかります。常時ではなく必要なときに取得し、まずステージングで試してください。
+
+## webhani の見方
+
+長時間稼働する Go のサービスを運用しているチームにとって、障害対応の道具として低コストで加えられる機能です。並行処理の設計を丁寧に行う代わりにはなりませんが、「メモリが増え続ける」という曖昧な症状を、具体的なスタックトレースに変えてくれます。Go 1.26 以前をお使いの場合でも、アップグレード前にテスト環境で試し、既存のリークを洗い出しておくのは有効です。
+
+Go バックエンドのパフォーマンスレビューや可観測性の整備は、webhani がご支援しています。少しずつ劣化していくサービスがあれば、お気軽にご相談ください。

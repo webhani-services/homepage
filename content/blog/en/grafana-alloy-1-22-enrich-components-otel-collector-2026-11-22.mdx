@@ -1,0 +1,73 @@
+---
+title: "Grafana Alloy 1.22: Enrich Components and an OpenTelemetry Collector Bump"
+description: "Alloy 1.22 moves to OpenTelemetry Collector v0.164.1 and promotes loki.enrich and prometheus.enrich to public preview. What to check before upgrading a production collector fleet."
+date: "2026-11-22"
+status: "published"
+tags: ["Grafana", "Monitoring", "OpenTelemetry", "Prometheus", "Observability"]
+thumbnail: ""
+author: "webhani"
+slug: "grafana-alloy-1-22-enrich-components-otel-collector-2026-11-22"
+---
+
+Grafana Alloy v1.22.0 was released on November 13, 2026. According to Grafana's own "what's new" post, two changes stand out: the embedded OpenTelemetry Collector components move to v0.164.1, and `loki.enrich` and `prometheus.enrich` graduate from experimental to public preview. Aggregator summaries mention further additions (SQL Server observability, Kubernetes event collection, more Kafka options), but we could not verify those against the primary changelog, so check the release notes before relying on them.
+
+## Why enrichment is worth attention
+
+Labels are where most observability budgets leak. Metrics and logs arrive from many sources with inconsistent metadata: one team labels by `service`, another by `app`, and nobody attaches the owning team or environment tier. Teams usually fix this in one of three places, all unsatisfying: in each application, in relabel rules that grow unmaintainable, or in the backend at query time.
+
+An enrich component lets a collector add labels from a lookup source in the pipeline, once, centrally. The exact arguments differ per component, and since these are public preview, expect them to change. Read the component reference for your version rather than copying snippets from blog posts, including this one.
+
+The general shape of an Alloy pipeline is stable and worth showing, because it is where enrichment would slot in:
+
+```alloy
+prometheus.scrape "app" {
+  targets    = discovery.kubernetes.pods.targets
+  forward_to = [prometheus.relabel.base.receiver]
+}
+
+prometheus.relabel "base" {
+  rule {
+    action        = "replace"
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  forward_to = [prometheus.remote_write.default.receiver]
+}
+
+prometheus.remote_write "default" {
+  endpoint {
+    url = sys.env("METRICS_URL")
+  }
+}
+```
+
+An enrich stage would sit between `relabel` and `remote_write`, taking over the metadata-joining work you currently approximate with relabel rules.
+
+## Upgrade checklist for a collector fleet
+
+An Alloy upgrade touches every host or pod that ships telemetry, so treat it like a database change, not a library bump.
+
+1. **Read the breaking-change section.** Alloy follows a documented release cadence; breaking changes, if any, are listed per version.
+2. **Validate configs offline.** Alloy can check a config without running it:
+
+   ```bash
+   alloy fmt --write config.alloy
+   alloy validate config.alloy   # use the subcommand your version documents
+   ```
+
+   If your version lacks a validate command, start a canary instance with the new config and watch its logs.
+3. **Canary one tier first.** Upgrade a single node pool or one environment, then compare scrape sample counts and remote-write error rates for a day.
+4. **Watch for cardinality changes.** A newer OpenTelemetry Collector base can change default attribute handling. Compare active series before and after; a jump means a label started flowing that did not before.
+5. **Keep rollback boring.** Pin the image tag. Rolling back should be a one-line change.
+
+## Preview components in production
+
+The practical question with a public-preview component is not "is it good?" but "what happens if it changes?" Our rule: use preview components where the failure mode is cosmetic (a missing label) rather than structural (dropped data). Enrichment fits that profile, since a failed lookup typically leaves a label absent rather than losing the series, but verify that behaviour in your version and keep an alert on the metric you care about.
+
+Do not move alert-critical labels (the ones your routing depends on) into a preview component until it is generally available. Keep those in plain relabel rules.
+
+## Our recommendation
+
+If you run Alloy already, upgrade through staging this month and trial enrichment on one log or metric stream that currently suffers from missing ownership labels. If you are still running separate Promtail or Grafana Agent installs, 1.22 is not the reason to migrate, but consolidating onto one collector is easier to justify with each release.
+
+The broader lesson applies to any collector: centralize metadata decisions in one place, test the config before it ships, and measure cardinality as a release criterion. Dashboards are only as good as the labels beneath them.

@@ -1,0 +1,124 @@
+---
+title: "Finding Goroutine Leaks in Production with Go 1.27's goroutineleak Profile"
+description: "How the goroutineleak profile in Go 1.27 differs from the regular goroutine profile, how to collect it from a running service, and the leak patterns it catches."
+date: "2026-12-01"
+status: "published"
+tags: ["Go", "Debugging", "Performance", "Observability", "Backend"]
+thumbnail: ""
+author: "webhani"
+slug: "go-1-27-goroutine-leak-profile-production-debugging-2026-12"
+---
+
+Goroutine leaks are one of the quieter ways a Go service degrades. Memory creeps up, the goroutine count never returns to baseline, and the CPU profile shows nothing because leaked goroutines are blocked, not running. Go 1.26 introduced a `goroutineleak` profile as an experiment and said the team aimed to enable it by default in Go 1.27; the Go blog describes it as part of 1.27. Check the release notes for the exact status in the toolchain version you run.
+
+This post shows how to collect it, how to read it, and where it fits in a debugging routine.
+
+## Why the normal goroutine profile is not enough
+
+The standard `goroutine` profile lists the stacks of *all* current goroutines. In a busy service that is thousands of entries, most of them healthy. You have to guess which ones should not be there.
+
+The leak profile is narrower. It reports goroutines the runtime concludes can never make progress, for example because they are blocked on a channel or lock that no live goroutine can reach. That moves the question from "which of these is suspicious?" to "here are the ones that are stuck for good."
+
+## A classic leak
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+func fetch(ctx context.Context) (string, error) {
+	result := make(chan string) // unbuffered
+
+	go func() {
+		time.Sleep(2 * time.Second) // simulated slow upstream
+		result <- "data"            // blocks forever if nobody receives
+	}()
+
+	select {
+	case v := <-result:
+		return v, nil
+	case <-ctx.Done():
+		return "", ctx.Err() // returns; the goroutine above is now stuck
+	}
+}
+
+func main() {
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_, err := fetch(ctx)
+		cancel()
+		fmt.Println(i, err)
+	}
+	time.Sleep(3 * time.Second)
+}
+```
+
+Each timed-out call abandons a goroutine that will block on `result <- "data"` indefinitely, since the receiver has returned. The fix is a buffered channel so the send can complete:
+
+```go
+result := make(chan string, 1)
+```
+
+## Collecting the profile
+
+If your service already exposes `net/http/pprof`, the profile is available at `/debug/pprof/goroutineleak`:
+
+```bash
+curl -s http://localhost:6060/debug/pprof/goroutineleak -o leak.pb.gz
+go tool pprof -top leak.pb.gz
+```
+
+From code, for example in a test or a diagnostic endpoint:
+
+```go
+import (
+	"os"
+	"runtime"
+	"runtime/pprof"
+)
+
+func dumpLeaks() {
+	runtime.GC() // give the runtime a chance to classify blocked goroutines
+	if p := pprof.Lookup("goroutineleak"); p != nil {
+		p.WriteTo(os.Stdout, 2)
+	}
+}
+```
+
+The `Lookup` returning nil is a useful guard: on a toolchain where the profile is still behind an experiment flag, it keeps your diagnostics code from panicking.
+
+## Where leaks usually come from
+
+Patterns worth searching for in code review:
+
+- **Unbuffered result channels** with a timeout or cancellation path on the receiving side (the example above).
+- **Workers ranging over a channel that is never closed**, after the producer has exited.
+- **`sync.WaitGroup` or mutex misuse**, where `Done` or `Unlock` is skipped on an early-return path.
+- **Fan-out without cancellation**, where one failure returns early and the remaining workers block on sends.
+- **Tickers and subscriptions** that are never stopped or unsubscribed.
+
+Using `errgroup` with a derived context, and always giving a sender either a buffer or a `select` on `ctx.Done()`, removes most of these.
+
+## A practical routine
+
+1. Expose pprof on an internal-only port. Do not publish it on a public listener.
+2. Add `goroutine count` to your dashboards and alert on a sustained upward trend, not on a fixed number.
+3. When the trend appears, take the leak profile, then take another after some time and compare.
+4. Group results by top-of-stack location. A single location with a growing count is your leak.
+5. Add a regression test that runs the code path and asserts the leak profile is empty afterwards.
+
+## Limits to keep in mind
+
+- The profile reflects what the runtime can prove is unreachable. A goroutine blocked on something still referenced elsewhere is a *potential* problem the leak profile may not flag, and the regular goroutine profile remains useful for that.
+- Treat the output as a lead, then confirm in code.
+- Taking profiles has a cost. Collect on demand, not continuously, and try it on staging first.
+
+## Our view
+
+For teams running long-lived Go services, this is a cheap addition to the incident toolkit. It does not replace good concurrency hygiene, but it turns a vague "memory keeps growing" into a specific stack trace. If you are on Go 1.26 or earlier, trying it in a test environment is a reasonable way to find existing leaks before you upgrade.
+
+webhani helps teams with Go backend performance reviews and observability setup; get in touch if you want a second pair of eyes on a service that is slowly degrading.

@@ -1,0 +1,94 @@
+---
+title: "Rust 1.100: The Never Type Is Stable, and the Fallback Change Is What to Test"
+description: "Rust 1.100 stabilizes the never type (!) in any type position and changes its fallback behavior. What it enables, what could break in existing crates, and a short upgrade checklist for CI."
+date: "2026-11-20"
+status: "published"
+tags: ["Rust", "Cargo", "Programming Languages", "CI/CD", "Developer Tooling"]
+thumbnail: ""
+author: "webhani"
+slug: "rust-1-100-never-type-fallback-cargo-2026-11"
+---
+
+Rust 1.100.0 was released on November 12, 2026. The number is a milestone, but the substance is the never type: `!` has been stable only as a function return type for years, and 1.100 makes it usable in any type position. Per the coverage we reviewed, it also turns `std::convert::Infallible` into an alias of `!`, changes the type that inference falls back to, and ships some Cargo improvements. This post is based on secondary reports, so confirm details against the official release notes before acting on them.
+
+If you write Rust services, the feature itself is a nicety. The fallback change is the part that deserves a CI run before you bump the toolchain.
+
+## What stabilizing `!` gives you
+
+A value of type `!` can never exist, which makes it the precise type for "this cannot happen." Usable in generic position, it removes a class of awkward workarounds. The classic example is a fallible trait with an infallible implementation:
+
+```rust
+use std::str::FromStr;
+
+struct Slug(String);
+
+impl FromStr for Slug {
+    // The conversion cannot fail, and the type says so.
+    type Err = !;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Slug(s.trim().to_lowercase().replace(' ', "-")))
+    }
+}
+
+fn main() {
+    // With an uninhabited error type the Err arm is unreachable,
+    // so an irrefutable pattern is accepted.
+    let Ok(slug) = "Hello World".parse::<Slug>();
+    println!("{}", slug.0);
+}
+```
+
+Before this, authors used `Infallible`, an empty enum, to get the same effect. Since `Infallible` is now reportedly an alias of `!`, existing code that names it keeps compiling, and the two spellings become interchangeable. That is the kind of change we like: new capability without forcing a rewrite.
+
+The practical gains are in API design. Generic code that is parameterized over an error type, such as `TryFrom` implementations, channel and stream adapters, and state machines with terminal states, can now express "no error" or "no further value" directly in the type.
+
+## The part that can bite: fallback
+
+When the compiler cannot infer a type, it historically fell back to `()` in some positions involving diverging expressions. Reports say that in 1.100 the fallback becomes `!`, including in the 2015, 2018 and 2021 editions. Most projects will not notice. The cases to watch are code and macros that rely on a diverging expression being typed as `()`, particularly in generic call sites where the type parameter is only constrained by a trait bound.
+
+A mismatch typically surfaces as a trait-bound error, not as a silent behavior change: code that compiled because `()` implemented some trait may stop compiling because `!` does not. That is the helpful failure mode. It is loud and caught at build time.
+
+The risk is therefore mostly in dependencies, not in your own crates. A transitive dependency that has not been updated can block your upgrade, and you will not be able to patch it quickly.
+
+## Upgrade checklist
+
+1. **Run the new toolchain in CI before bumping the pinned one.** Add a non-blocking job so you see failures without breaking the main pipeline.
+
+```yaml
+# GitHub Actions: trial job on the new stable toolchain
+jobs:
+  rust-1-100-trial:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo +1.100.0 check --workspace --all-targets --all-features
+      - run: cargo +1.100.0 test --workspace
+```
+
+2. **Check the whole feature matrix**, including `--no-default-features` and optional dependencies, since diverging code often hides behind `cfg` flags.
+3. **Update dependencies first**, then re-run. A failing crate is likely to have a fix already published.
+4. **Read the compiler's future-incompatibility output** on your current toolchain. Fallback changes of this kind are usually preceded by lints, and clearing them before the upgrade makes the bump uneventful.
+5. **Pin with `rust-toolchain.toml`** so local builds and CI agree on the version.
+
+```toml
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+```
+
+## Cargo changes worth a look
+
+Coverage of 1.100 also mentions Cargo reporting unused dependencies and reorganizing its build directory to reduce collisions between build configurations that share one directory. One report additionally mentions a `global-min-publish-age` setting as a supply-chain defense. We have not verified the exact name or semantics, so treat that one as a lead to check in the Cargo documentation.
+
+If it works as described, a minimum publish age is a useful idea for the same reason cooldown settings are useful in the npm ecosystem: many malicious releases are caught within hours or days, so refusing to resolve a brand-new version gives scanners time to react. It is cheap protection for teams that build in CI with fresh dependency resolution.
+
+The unused-dependency reporting is simpler to appreciate. Pruning unused crates shortens build times and shrinks the audit surface, and it does so without tooling beyond Cargo itself.
+
+## Our take
+
+Rust 1.100 is an easy upgrade for most codebases and a nicer type system afterward. The sensible approach is a trial CI job on the new toolchain this week, a dependency refresh, and then a pin bump. Do not skip the trial: the one change with teeth, the fallback behavior, shows up in generic and macro-heavy code, which is exactly where surprises are expensive to debug late.
+
+For teams considering Rust for new backend components, this release does not change the case for or against it. It does show the language continuing to close long-standing gaps without breaking compatibility, which is the property that matters most for code you expect to maintain for years.

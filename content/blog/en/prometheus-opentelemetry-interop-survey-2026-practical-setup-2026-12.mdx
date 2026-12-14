@@ -1,0 +1,109 @@
+---
+title: "Prometheus and OpenTelemetry in 2026: What the Interoperability Survey Says and How to Set Up Both Without Pain"
+description: "The OpenTelemetry project's 2026 survey shows Prometheus interoperability improving but not solved. A practical guide to mixing exporters and OTLP, naming translation, and avoiding double instrumentation."
+date: "2026-12-01"
+status: "published"
+tags: ["Prometheus", "OpenTelemetry", "Monitoring", "Observability", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "prometheus-opentelemetry-interop-survey-2026-practical-setup-2026-12"
+---
+
+The OpenTelemetry project published results from its 2026 survey on Prometheus and OpenTelemetry interoperability. Two findings stand out. According to the survey, the average ease-of-use rating rose from 3.1 in 2024 to 3.6, and the share of respondents who found the two hard to use together fell from 29% to 10%. At the same time, the largest group still answered "neither easy nor difficult," and a mixed setup remains the norm: nearly half of respondents combine Prometheus-style and OTel-style instrumentation for infrastructure metrics, and about 30% do so for application metrics. Prometheus exporters are still the most common infrastructure method (72%), ahead of OTel receivers (57%).
+
+In short: it works better than it used to, and most teams will run both for a long time. Here is how we would set that up deliberately.
+
+## Decide who owns what
+
+A mixed environment goes wrong when the same signal is collected twice or named two ways. A simple split that works for many teams:
+
+- **Infrastructure and third-party components** (node, databases, brokers): keep Prometheus exporters and scraping. They are mature and well documented.
+- **Application metrics and traces** in new services: instrument with OpenTelemetry SDKs and send OTLP.
+- **One backend for metrics**: Prometheus-compatible storage, so dashboards and alerts query one place.
+
+Write this split down. Most "duplicate metric" incidents come from two teams making different choices for the same service.
+
+## Receive OTLP in Prometheus
+
+Prometheus 3.x can accept OTLP over HTTP when you enable the receiver:
+
+```bash
+prometheus \
+  --config.file=prometheus.yml \
+  --web.enable-otlp-receiver
+```
+
+Applications then export metrics to the `/api/v1/otlp/v1/metrics` path. Alternatively, route through an OpenTelemetry Collector and let it handle batching, resource attributes, and fan-out:
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+      http:
+
+processors:
+  batch: {}
+  resource/env:
+    attributes:
+      - key: deployment.environment
+        value: production
+        action: upsert
+
+exporters:
+  otlphttp/prometheus:
+    endpoint: http://prometheus:9090/api/v1/otlp
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [resource/env, batch]
+      exporters: [otlphttp/prometheus]
+```
+
+A Collector in the middle is our default for anything beyond a single service: it gives you one place to rename, drop, or enrich data.
+
+## Names and labels are where friction remains
+
+The data models differ, and the survey's remaining pain points sit here:
+
+- OTel metric names use dots (`http.server.request.duration`); Prometheus historically used underscores and unit/type suffixes (`_seconds`, `_total`).
+- Resource attributes (`service.name`, `k8s.namespace.name`) are not labels by default. Prometheus exposes them through `target_info` unless you promote selected ones.
+- Newer Prometheus versions have a configurable translation strategy for OTLP names, including options that keep UTF-8 names. Check the documentation for the version you run, because defaults and option names have changed between releases.
+
+Promote only the resource attributes you actually query by:
+
+```yaml
+otlp:
+  promote_resource_attributes:
+    - service.name
+    - service.namespace
+    - deployment.environment
+    - k8s.namespace.name
+```
+
+Promoting everything inflates cardinality and cost. Start with five or fewer.
+
+## Avoid double instrumentation
+
+If a service has an auto-instrumentation agent *and* a Prometheus client library emitting HTTP metrics, you now have two request-rate series that disagree slightly. Pick one per service and disable the other. In review, ask: "Which library produces `http` request duration for this service?" There should be exactly one answer.
+
+## Alerts and dashboards
+
+Alert rules written against `http_server_duration_seconds_bucket` break silently if you change the translation strategy. Before changing naming, grep your rules and dashboards, and run the old and new names in parallel for a release cycle using recording rules that alias one to the other.
+
+## A rollout plan
+
+1. Inventory current sources: exporters, client libraries, OTel SDKs.
+2. Choose the owner per signal using the split above.
+3. Deploy a Collector and send one non-critical service via OTLP.
+4. Compare its series and dashboards with the previous version.
+5. Fix naming and label promotion, then repeat service by service.
+6. Retire duplicated instrumentation as you go.
+
+## Our view
+
+The survey matches what we see in client environments: interoperability is no longer the blocker, but unplanned mixing is. The cost of a hybrid setup is mostly naming, cardinality, and ownership, all of which are decisions, not technology. Make those decisions once, document them, and the two ecosystems coexist well.
+
+webhani supports teams in designing observability stacks across Prometheus, Grafana, and OpenTelemetry. Reach out if you want a review of your current setup.

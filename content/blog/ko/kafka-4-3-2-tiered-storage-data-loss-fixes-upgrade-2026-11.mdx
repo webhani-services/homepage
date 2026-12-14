@@ -1,0 +1,89 @@
+---
+title: "Kafka 4.3.2, Tiered Storage의 데이터 손실 Bug 2건 수정: 영향을 받는지 확인하기"
+description: "Apache Kafka 4.3.2는 Leader 선출 후의 크기 기반 Retention과, 재시작 후 Time Index 절단이라는 Tiered Storage의 데이터 손실 가능성 2건을 수정했습니다. 영향받는 Topic을 찾는 방법과 Upgrade 진행 방식을 설명합니다."
+date: "2026-11-23"
+status: "published"
+tags: ["Kafka", "Queuing", "Data Streaming", "Operations", "Upgrade Planning"]
+thumbnail: ""
+author: "webhani"
+slug: "kafka-4-3-2-tiered-storage-data-loss-fixes-upgrade-2026-11"
+---
+
+Apache Kafka 4.3.2가 2026년 10월 23일에 공지되었으며, 4.3.1 이후 약 60건의 문제가 수정되었습니다. 그중 2건이 Tiered Storage의 데이터 손실 가능성이 있는 Bug로, 다음 Maintenance Window 전에 Release Note를 읽어 볼 가치가 있습니다. Kafka 4.3에서 Tiered Storage를 켠 Topic이 하나라도 있다면 우선순위를 높여 대응해야 하는 Release입니다.
+
+아래 내용은 4.3.2의 공식 공지와 Release Note에 근거합니다. 구체적인 발생 조건은 링크된 JIRA Ticket에서 확인하십시오.
+
+## 두 가지 문제
+
+**Leader 선출 후의 크기 기반 Retention(KAFKA-20732).** 공지에 따르면 Leader 선출 후 크기 기반 Retention이 아직 보존 기간 내에 있는 Data를 Local과 Remote 양쪽 Tier에서 삭제할 수 있었습니다. Release Note는 Trigger 중 하나로 Remote Storage의 최대 Offset이 설정되지 않은 상태(`-1`)를 들며, 이는 KAFKA-20746에서 추적됩니다. 즉 Leader가 바뀐 직후 Offset이 아직 확립되지 않은 Partition의 상태이며, 위험은 Failover 전후에 집중됩니다.
+
+**재시작 시 Time Index 절단(KAFKA-20979).** Broker 재시작으로 Time Index가 잘려 나가고, 그 결과 시간 기반 Retention이 아직 보존 기간 내에 있는 Segment를 삭제할 수 있었습니다.
+
+둘 다 구조가 같습니다. Failover나 재시작 같은 일상적인 작업 후 Metadata가 어떤 상태가 되고, Retention Task가 잘못된 삭제 판단을 내리는 것입니다. 증상을 본 적이 없더라도 심각하게 받아들여야 하는 이유입니다. Retention 로직으로 인한 Data 손실은 Consumer가 사라진 Offset을 요청할 때까지 드러나지 않습니다.
+
+그렇다고 Tiered Storage를 끌 이유는 아닙니다. Broker의 Disk 비용을 줄이는 수단으로 여전히 유효하지만, 두 Tier에 걸친 Retention 로직이 추가되므로 이런 Patch Release는 평소보다 빠르게 운영에 반영할 만합니다.
+
+## Step 1: Tiered Storage를 쓰는지 확인
+
+Tiered Storage는 Topic 단위로 켜며 Broker에 Remote Storage Manager가 필요합니다. 활성화된 Topic을 나열합니다.
+
+```bash
+# Remote Storage가 활성화된 Topic
+kafka-topics.sh --bootstrap-server broker:9092 --list | while read t; do
+  kafka-configs.sh --bootstrap-server broker:9092 \
+    --entity-type topics --entity-name "$t" --describe \
+    | grep -q 'remote.storage.enable=true' && echo "$t"
+done
+```
+
+해당하는 Topic마다 Retention 설정을 기록합니다. KAFKA-20732와 관련된 것은 크기 기반 경로입니다.
+
+```bash
+kafka-configs.sh --bootstrap-server broker:9092 \
+  --entity-type topics --entity-name orders --describe
+# 확인할 항목: retention.bytes, retention.ms, local.retention.bytes, local.retention.ms
+```
+
+크기 기반 문제에서는 `retention.bytes`를 설정한 Topic을 가장 먼저 살펴보십시오. `retention.ms`만 쓰는 Topic은 주로 재시작과 관련된 Index 문제의 대상입니다.
+
+## Step 2: 현재 Version 확인
+
+```bash
+kafka-broker-api-versions.sh --bootstrap-server broker:9092 | head -1
+# 또는 배포 중인 Broker의 Image/Package Version을 확인
+```
+
+Tiered Storage Topic이 있는 4.3.0 또는 4.3.1이라면 4.3.2로의 이동을 계획하십시오. 이전 Line이라면 Backport되었다고 단정하지 말고 해당 Line의 Upgrade Guide를 확인합니다.
+
+## Step 3: 신중하게 Rollout
+
+같은 Minor Line 안의 Patch Upgrade는 보통 Rolling Restart이지만, 재시작은 두 번째 Bug의 Trigger이기도 하므로 신중하게 진행합니다.
+
+1. 먼저 중요도가 낮은 Cluster에서 Upgrade하고, Consumer가 오래된 Offset에서 읽는 상태로 Tiered Storage Topic에 대해 Leader 선출 Drill(예: Broker 1대 재시작)을 수행합니다.
+2. 운영에서는 Broker를 한 대씩 재시작하고, Under-replicated Partition이 0으로 돌아올 때까지 기다린 뒤 다음으로 넘어갑니다.
+3. Binary 교체, Broker 재시작 순으로 진행하고, 설정 변경을 동시에 겹치지 않습니다.
+4. Rollback 절차는 준비하되, Rollback도 Broker 재시작을 수반한다는 점에 유의합니다.
+
+## Step 4: 이런 문제를 잡아낼 수 있는 Monitoring 추가
+
+Version과 무관하게 저렴하면서 유용한 불변 조건이 있습니다. Tiered Storage Topic의 가장 오래된 Offset이 Retention 설정에서 기대되는 속도보다 빠르게 앞으로 가지 않는다는 것입니다.
+
+```bash
+kafka-get-offsets.sh --bootstrap-server broker:9092 \
+  --topic orders --time earliest
+```
+
+이를 Partition별로 주기적으로 기록하고(Metrics 시스템에 쓰는 정기 Job이면 충분합니다), Retention 만료와 맞지 않는 가장 오래된 Offset의 급격한 점프에서 Alert를 발생시킵니다. 그러면 조용한 Retention 손실이 눈에 보이는 불연속으로 나타납니다. Prometheus와 Grafana를 쓴다면 Topic·Partition 단위의 Gauge로 Export하십시오.
+
+Data를 절대 건너뛰면 안 되는 Consumer에서는 Offset 범위 밖으로 인한 Reset도 Alert 대상으로 삼고, 설계상 가장 오래된/최신 Offset으로의 묵시적 점프보다 명시적 실패를 택한다면 `auto.offset.reset=none`을 설정합니다.
+
+## Release의 다른 내용
+
+이 Release에는 공개된 CVE에 대응하는 의존성 Update(공지에는 jackson-databind, lz4-java, log4j, jetty가 언급됨)와 Kafka Streams 수정도 포함됩니다. Tiered Storage를 쓰지 않더라도 정기 Upgrade로 진행할 만한 가치가 있습니다.
+
+## 정리
+
+- Kafka 4.3.x에서 Tiered Storage를 쓴다면 4.3.2로 이동합니다.
+- Tiered Storage Topic을 파악하고, 크기 기반 Retention을 쓰는 Topic을 따로 확인합니다.
+- Upgrade 전후로 Tiered Storage Topic에 대한 Broker 재시작을 예행연습합니다.
+- 가장 오래된 Offset을 Monitoring해서 예상치 못한 삭제가 몇 주 뒤의 Consumer 장애가 아니라 Alert로 나타나게 합니다.

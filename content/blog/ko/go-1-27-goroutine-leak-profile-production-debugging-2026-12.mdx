@@ -1,0 +1,124 @@
+---
+title: "Go 1.27의 goroutineleak Profile로 운영 환경의 Goroutine Leak 찾기"
+description: "Go 1.27의 goroutineleak Profile이 일반 goroutine Profile과 어떻게 다른지, 실행 중인 Service에서 수집하는 방법, 탐지할 수 있는 Leak 패턴을 설명합니다."
+date: "2026-12-01"
+status: "published"
+tags: ["Go", "Debugging", "Performance", "Observability", "Backend"]
+thumbnail: ""
+author: "webhani"
+slug: "go-1-27-goroutine-leak-profile-production-debugging-2026-12"
+---
+
+Goroutine Leak은 Go Service를 조용히 열화시키는 원인 중 하나입니다. Memory가 서서히 늘고 goroutine 수가 기준선으로 돌아오지 않지만, Leak된 goroutine은 실행 중이 아니라 Block된 상태이므로 CPU Profile에는 아무것도 나타나지 않습니다. Go 1.26에서 `goroutineleak` Profile이 실험 기능으로 도입되었고, Release Note는 Go 1.27에서 기본 활성화를 목표로 한다고 밝혔습니다. Go 공식 Blog는 이를 1.27의 기능으로 소개합니다. 사용 중인 Toolchain에서의 정확한 상태는 Release Note로 확인하시기 바랍니다.
+
+이 글에서는 수집 방법, 읽는 법, 그리고 디버깅 흐름에서의 위치를 다룹니다.
+
+## 일반 goroutine Profile만으로는 부족한 이유
+
+표준 `goroutine` Profile은 현재 존재하는 **모든** goroutine의 Stack을 나열합니다. 바쁜 Service에서는 수천 건이 되고, 대부분은 정상입니다. 무엇이 수상한지는 사람이 추측해야 합니다.
+
+Leak Profile은 범위가 더 좁습니다. Runtime이 "더 이상 진행할 수 없다"고 판단한 goroutine, 예를 들어 어디에서도 도달할 수 없는 Channel이나 Lock에서 대기 중인 goroutine만 보고합니다. "무엇이 의심스러운가"에서 "영원히 멈춰 있는 것은 이것이다"로 질문이 바뀝니다.
+
+## 전형적인 Leak
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+func fetch(ctx context.Context) (string, error) {
+	result := make(chan string) // Buffer 없음
+
+	go func() {
+		time.Sleep(2 * time.Second) // 느린 Upstream 모사
+		result <- "data"            // 수신자가 없으면 영원히 Block
+	}()
+
+	select {
+	case v := <-result:
+		return v, nil
+	case <-ctx.Done():
+		return "", ctx.Err() // 여기서 return하므로 위 goroutine은 남겨진다
+	}
+}
+
+func main() {
+	for i := 0; i < 3; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_, err := fetch(ctx)
+		cancel()
+		fmt.Println(i, err)
+	}
+	time.Sleep(3 * time.Second)
+}
+```
+
+Timeout이 발생할 때마다 `result <- "data"`에서 영원히 Block되는 goroutine이 하나씩 남습니다. 수신 측이 이미 return했기 때문입니다. 해결책은 Buffer가 있는 Channel을 사용해 송신이 완료되도록 하는 것입니다.
+
+```go
+result := make(chan string, 1)
+```
+
+## Profile 수집
+
+이미 `net/http/pprof`를 노출하고 있다면 `/debug/pprof/goroutineleak`에서 가져올 수 있습니다.
+
+```bash
+curl -s http://localhost:6060/debug/pprof/goroutineleak -o leak.pb.gz
+go tool pprof -top leak.pb.gz
+```
+
+Test나 진단용 Endpoint처럼 코드에서 수집하려면 다음과 같이 합니다.
+
+```go
+import (
+	"os"
+	"runtime"
+	"runtime/pprof"
+)
+
+func dumpLeaks() {
+	runtime.GC() // Block된 goroutine을 분류할 기회를 Runtime에 준다
+	if p := pprof.Lookup("goroutineleak"); p != nil {
+		p.WriteTo(os.Stdout, 2)
+	}
+}
+```
+
+`Lookup`이 nil을 반환하는 경우를 처리해 두면, 실험 Flag가 필요한 Toolchain에서도 진단 코드가 Panic을 일으키지 않습니다.
+
+## Leak이 자주 생기는 곳
+
+Code Review에서 찾아볼 만한 패턴입니다.
+
+- **Buffer 없는 결과 Channel**: 수신 측에 Timeout이나 Cancel 경로가 있는 경우(위 예제)
+- **닫히지 않는 Channel을 `range`하는 Worker**: 송신 측이 이미 종료된 경우
+- **`sync.WaitGroup`이나 Mutex 오용**: 조기 return 경로에서 `Done`이나 `Unlock`이 빠지는 경우
+- **Cancel이 없는 Fan-out**: 한 건의 실패로 조기 return하고, 나머지 Worker가 송신에서 Block되는 경우
+- **중지되거나 구독 해제되지 않는 Ticker와 Subscription**
+
+`errgroup`과 파생 Context를 사용하고, 송신 측에는 반드시 Buffer나 `ctx.Done()`에 대한 `select`를 두면 대부분 예방할 수 있습니다.
+
+## 실무 절차
+
+1. pprof는 내부 전용 Port에서만 노출한다. 공개 Listener에 올리지 않는다.
+2. Dashboard에 goroutine 수를 추가하고, 고정값이 아니라 지속적인 증가 추세를 기준으로 Alert를 건다.
+3. 추세가 보이면 Leak Profile을 수집하고, 시간이 지난 뒤 한 번 더 수집해 비교한다.
+4. Stack 최상단 위치로 Grouping한다. 개수가 계속 늘어나는 한 지점이 Leak의 원인이다.
+5. 해당 코드 경로를 실행한 뒤 Leak Profile이 비어 있는지 검증하는 Regression Test를 추가한다.
+
+## 유의할 점
+
+- 이 Profile은 Runtime이 "도달 불가능"임을 증명할 수 있는 것만 보고합니다. 다른 곳에서 여전히 참조되는 대상을 기다리는 goroutine은 Leak Profile에서 잡히지 않을 수 있으며, 그런 경우에는 일반 goroutine Profile이 계속 유용합니다.
+- 출력은 단서로 취급하고, 반드시 코드에서 확인하십시오.
+- Profile 수집에는 비용이 듭니다. 상시 수집이 아니라 필요할 때만 수집하고, 먼저 Staging에서 시험하십시오.
+
+## webhani의 관점
+
+장시간 실행되는 Go Service를 운영하는 팀에게는 장애 대응 도구로 낮은 비용에 추가할 수 있는 기능입니다. 동시성 설계를 꼼꼼히 하는 것을 대체하지는 못하지만, "Memory가 계속 늘어난다"는 막연한 증상을 구체적인 Stack Trace로 바꿔 줍니다. Go 1.26 이하를 사용 중이더라도, 업그레이드 전에 Test 환경에서 시험해 기존 Leak을 미리 찾아 두는 것은 합리적입니다.
+
+Go Backend의 성능 검토와 Observability 구축은 webhani가 지원하고 있습니다. 서서히 느려지는 Service가 있다면 편하게 문의해 주십시오.

@@ -1,0 +1,112 @@
+---
+title: "AgentCore Runtime V2 Is the New Default: Bigger Sessions, Snapshot Starts, and What to Check Before You Redeploy"
+description: "New Amazon Bedrock AgentCore agents now default to Runtime V2, with larger sessions and snapshot-based starts. A practical checklist for state, randomness, cost, and migration from V1."
+date: "2026-12-01"
+status: "published"
+tags: ["AWS", "Bedrock AgentCore", "AI Agents", "Cloud Infrastructure", "LLM"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-agentcore-runtime-v2-default-snapshot-restore-checklist-2026-12"
+---
+
+AWS announced the next-generation Amazon Bedrock AgentCore Runtime in mid-November, and new agents now default to it ("V2"). Per AWS and the secondary coverage we reviewed, the headline changes are larger per-session limits (up to 8 vCPUs and 32 GB of memory, with container images up to 10 GB) and much faster starts, because sessions are restored from an initialized snapshot instead of booting from scratch.
+
+Those numbers are easy to repeat. The more useful question for an engineering team is what changes in the *behavior* of your agent when its sessions come from a snapshot. This post covers that, plus cost and migration notes.
+
+Figures below come from AWS's announcement and third-party write-ups; limits and regional availability vary by source, so confirm them in the official AgentCore documentation before you plan around them.
+
+## What changed
+
+- **Session size**: up to 8 vCPUs / 32 GB per session, up from 2 vCPUs / 8 GB in earlier configurations.
+- **Image size**: container images up to 10 GB, which matters for agents that bundle local models, browsers, or data tooling.
+- **Start time**: reported P75 startup under 2 seconds for a 2 GB image, compared with roughly 30 seconds on the previous generation.
+- **Memory billing**: idle memory is reclaimed after a short period, with a small minimum billed.
+- **Pricing**: the per-vCPU-hour and per-GB-hour rates are higher than V1 on paper (reported as $0.1276 and $0.0169 versus $0.0895 and $0.00945). Whether total cost goes up or down depends on how much idle time your sessions had.
+
+## The part that deserves attention: snapshot restore
+
+When a runtime restores many sessions from the same initialized snapshot, anything computed *during initialization* is shared by all of them. That is where the subtle bugs live.
+
+Typical problems:
+
+- A random seed, UUID namespace, or nonce generated at import time is now identical across sessions.
+- A token or API client created at startup and cached globally is reused beyond the lifetime you assumed.
+- A connection opened during init is already stale when the snapshot is restored later.
+- Wall-clock-derived values (start time, "session age") computed at init are wrong.
+
+Reports on the V2 rollout mention exactly the first case: random numbers generated at startup being identical across instances. Treat that as a design rule, not a footnote.
+
+### Move per-session state out of module scope
+
+```python
+import secrets
+import time
+from dataclasses import dataclass, field
+
+
+# Risky on a snapshot-restored runtime: evaluated once, at init.
+SESSION_SALT = secrets.token_hex(16)
+STARTED_AT = time.time()
+
+
+@dataclass
+class AgentSession:
+    """State that must be unique per session, created on first request."""
+    session_id: str
+    salt: str = field(default_factory=lambda: secrets.token_hex(16))
+    started_at: float = field(default_factory=time.time)
+    http_client: object | None = None  # created lazily, never at import
+
+
+_sessions: dict[str, AgentSession] = {}
+
+
+def get_session(session_id: str) -> AgentSession:
+    session = _sessions.get(session_id)
+    if session is None:
+        session = AgentSession(session_id=session_id)
+        _sessions[session_id] = session
+    return session
+```
+
+The rule: initialization may load code, models, and read-only configuration. Anything that must differ between sessions or expire over time is created on the first invocation, not at import.
+
+### Reconnect on use, not on start
+
+For database pools, MCP client connections, and outbound HTTP sessions, validate the connection when you use it and recreate it on failure. A pool that was healthy when the snapshot was taken is not guaranteed to be healthy when the snapshot is restored minutes later.
+
+## Using the larger envelope
+
+More memory and CPU change what you can keep inside the agent runtime:
+
+- Running a headless browser or document-processing step next to the agent instead of calling a separate service.
+- Keeping a larger working set (retrieval indexes, parsed repositories) in memory for the life of a session.
+- Bundling tooling in a bigger image rather than downloading it at first use.
+
+We would still be cautious about treating 32 GB as a license to remove limits. Set explicit per-tool timeouts and memory ceilings so a runaway tool call fails fast instead of consuming the whole session.
+
+## Cost: measure before and after
+
+A higher unit price with faster starts and reclaimed idle memory can be cheaper for bursty, interactive agents and more expensive for long-lived sessions that hold memory continuously. Before redeploying:
+
+1. Export a week of session durations and memory usage from your current observability.
+2. Estimate V2 cost with both the active and idle profile.
+3. Redeploy one low-risk agent and compare real billing after a few days.
+
+Do not extrapolate from list prices alone.
+
+## Migration checklist
+
+- [ ] Search for module-level `random`, `uuid`, `secrets`, `time.time()`, and client construction.
+- [ ] Confirm no secret or short-lived credential is cached from init.
+- [ ] Add reconnect-on-failure to every long-lived connection.
+- [ ] Re-test session resume behavior, especially anything that assumes a fresh process.
+- [ ] Verify image size, region support, and VPC or networking settings against current docs.
+- [ ] Compare cost on one agent before moving the rest.
+- [ ] Decide explicitly whether existing V1 agents stay as they are; a default for new agents does not by itself mean you must migrate old ones.
+
+## Our view
+
+Faster starts remove one of the main reasons teams kept agents warm or rebuilt their own session pools, which simplifies architecture. The tradeoff is that the runtime now has *restore semantics*, and code written assuming "a fresh process per session" can break in ways that are hard to see in testing. Audit initialization first, then take advantage of the larger limits.
+
+If you are designing or hardening agent infrastructure on AWS, webhani can help review the runtime design, state handling, and cost model.
