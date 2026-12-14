@@ -1,0 +1,78 @@
+---
+title: "AWS Greenlight and Context: Deterministic Guardrails for AI Agents"
+description: "AWS announced Greenlight (preview) and Context (GA) at re:Invent 2026. What they are meant to solve, what is still unverified, and how to evaluate rule-based agent controls in your own stack."
+date: "2026-12-13"
+status: "published"
+tags: ["AI", "AWS", "Agents", "Security", "Governance"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-greenlight-context-agent-guardrails-reinvent-2026-12-13"
+---
+
+Most re:Invent 2026 coverage was about new models and instances. The more useful announcements for teams shipping agents were two smaller ones: AWS Greenlight, in preview, and AWS Context, reported as generally available. Both address the same gap: agents that act on company data with rules that live only in a prompt.
+
+This post is based on AWS announcements and secondary coverage. Pricing, region availability and exact behavior are not confirmed here, so check the official AWS pages before planning around them.
+
+## What was announced
+
+According to AWS and trade coverage:
+
+- **AWS Greenlight** is an automated reasoning service. You write rules in natural language, and the service turns them into controls that are evaluated deterministically, not by asking the model to behave. It is in preview, reportedly as a power for Kiro and as a plugin for Claude Code and Codex. Multi-agent support is described as planned.
+- **AWS Context** builds a context graph: how your data, business terms and rules relate to each other. It is reported as GA, with some catalog connections (Snowflake, Databricks) still in preview.
+
+Coverage also mentioned Claude Managed Agents for Amazon Bedrock in preview. We have not evaluated that one.
+
+## Why deterministic controls matter
+
+Prompt-based policy ("never refund more than $500", "never touch production tables") is a request, not an enforcement. A model can follow it 999 times and fail on the 1000th, especially after a long tool-calling chain. The usual fix is a check in code between the agent and the side effect.
+
+A policy layer that evaluates rules outside the model is the same idea made reusable. The design question is where the check sits and what it can see.
+
+```ts
+type ToolCall = { tool: string; args: Record<string, unknown>; actor: string };
+type Decision = { allow: true } | { allow: false; reason: string };
+
+// The agent proposes; this function decides. It never calls the model.
+export function authorize(call: ToolCall): Decision {
+  if (call.tool === "issue_refund") {
+    const amount = Number(call.args.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { allow: false, reason: "invalid amount" };
+    }
+    if (amount > 500) {
+      return { allow: false, reason: "refund above 500 requires human approval" };
+    }
+  }
+  if (call.tool === "run_sql" && /\b(drop|truncate|delete)\b/i.test(String(call.args.query))) {
+    return { allow: false, reason: "destructive SQL is not permitted" };
+  }
+  return { allow: true };
+}
+```
+
+Hand-written rules like this work, but they drift from the written policy and nobody outside engineering can read them. A service that compiles natural-language rules into checks promises to close that gap. Whether it does is what a preview should tell you.
+
+## What to test before relying on it
+
+We would run a small evaluation before putting any rule engine in a production path:
+
+1. **Rule fidelity.** Write ten policies your compliance or support team already has. Check that each compiled rule means what the author intended, including boundary cases (exactly 500, negative amounts, missing fields).
+2. **Failure mode.** If the service is unreachable or returns an error, does the agent fail closed? A guardrail that fails open is a logging tool.
+3. **Latency.** Agents make many tool calls. Measure the per-call overhead and decide whether you check every call or only side-effecting ones.
+4. **Auditability.** Each decision should be logged with the rule that fired and the inputs, so a denied action can be explained later.
+5. **Coverage.** The check only protects calls that route through it. Any tool the agent can reach directly bypasses the policy.
+
+## The data side: context graphs
+
+Context addresses a different failure: agents that answer confidently from the wrong table because "active customer" means three things across your systems. A graph of terms, owners and rules is a reasonable way to give an agent the right definition. The same caution applies. A graph is only as good as its upkeep, and a stale definition is worse than none because it looks authoritative.
+
+If you try it, start with five business terms that already cause confusion in your reports, and measure whether answers become consistent.
+
+## Our recommendation
+
+- Treat Greenlight as something to evaluate in a sandbox, not a dependency. It is a preview, and multi-agent support is not there yet.
+- Whatever you use, keep enforcement outside the model and fail closed.
+- Keep a minimal in-code check (like the example above) for the few actions that must never happen. It is cheap, and it still works if a managed service changes or disappears.
+- Log denials. They show you where the agent's behavior and your policy disagree, which is the most useful signal you will get.
+
+The pattern matters more than the product. Rules that the model cannot talk its way around are what let you give an agent real permissions. AWS shipping a managed version is a sign the pattern is becoming standard, and a good reason to design your tool layer so a policy check can be inserted at one point.
