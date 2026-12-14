@@ -1,0 +1,121 @@
+---
+title: "Next.js Security Release Day: Proving the Patch Actually Reached Production"
+description: "Today's scheduled Next.js security release is easy to merge and easy to misjudge. A short runbook for confirming that the patched version is what your users are really being served, across lockfiles, containers, and CDN caches."
+date: "2026-12-15"
+status: "published"
+tags: ["Next.js", "Security", "CI/CD", "DevOps", "Dependency Management"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-security-release-day-verify-deployed-version-runbook-2026-12-15"
+---
+
+The Next.js team scheduled a security release for today, December 15, 2026, with the patches shipping on the 16.5.x line. We covered preparation earlier this month. This post is about the other half: after you bump the version, how do you know the fix is actually running?
+
+A note on scope. At the time of writing we had confirmed the schedule and the 16.5 target from the official announcement, and had not read the final advisory text. Per the advance notice, the release covers multiple high-severity issues, with details published alongside the release. We make no claims about specific vulnerabilities here. Read the advisories for affected components and versions, then use this runbook to check your own estate.
+
+## Why "I merged the PR" is not enough
+
+A version bump can fail to reach users in at least five ways, and each of them has happened to teams we have worked with:
+
+1. **The lockfile did not change.** A range like `^16.4.0` in `package.json` with a stale lockfile installs the old version in CI.
+2. **A monorepo has two copies.** One app moved to 16.5, another workspace still resolves an older `next` through a hoisted dependency.
+3. **The container image was cached.** A Docker layer containing `node_modules` was reused because the layer key did not change.
+4. **The deploy did not finish.** A rollout stalled, and some instances serve the old build.
+5. **A CDN or cache serves old responses.** For fixes in response handling or caching, stale cached content can outlive the patched server.
+
+A runbook that checks each layer takes about twenty minutes and removes the guessing.
+
+## Step 1: What does the source tree resolve?
+
+Run this in every app and workspace, not just the root:
+
+```bash
+npm ls next --all
+# or: pnpm why next / yarn why next
+```
+
+You want every path to show the same patched version. Two lines with different versions mean a second copy that needs an override or a workspace-level bump.
+
+If you pin with an override, make it explicit so it cannot silently drift:
+
+```json
+{
+  "overrides": {
+    "next": "16.5.1"
+  }
+}
+```
+
+Use the version the advisory names as fixed, not the one in this example. We have seen 16.5.1 mentioned by secondary sources as the latest tag, but the advisory is the authority.
+
+## Step 2: What does the built artifact contain?
+
+The lockfile describes intent. The image describes reality. Check the built container directly:
+
+```bash
+docker run --rm --entrypoint node your-image:tag \
+  -e "console.log(require('next/package.json').version)"
+```
+
+Put this in CI as a gate. A small script that fails the build when the installed `next` is below a minimum version is cheap, and it turns the next security release into a one-line change to the constant:
+
+```ts
+// scripts/assert-next-version.mjs
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+
+const MIN = process.env.MIN_NEXT_VERSION;
+const installed = require("next/package.json").version;
+
+const parse = (v) => v.split(".").slice(0, 3).map(Number);
+const [have, need] = [parse(installed), parse(MIN)];
+const firstDiff = have.findIndex((n, i) => n !== need[i]);
+const tooOld = firstDiff !== -1 && have[firstDiff] < need[firstDiff];
+
+if (tooOld) {
+  console.error(`next ${installed} is below required ${MIN}`);
+  process.exit(1);
+}
+```
+
+This is a plain major.minor.patch comparison. If you already depend on a semver library, `semver.lt(installed, MIN)` does the same job in one line.
+
+## Step 3: What is the running fleet serving?
+
+A passing build does not prove the rollout completed. Expose the build identifier you already have. Next.js writes a build ID, and most teams also set a commit SHA at build time. Surface the SHA in a response header or health endpoint, then check every instance:
+
+```bash
+for host in app-1 app-2 app-3; do
+  curl -s "https://$host.internal/healthz" | jq -r '.commit'
+done
+```
+
+If you deploy on a platform that manages instances for you, check the deployment record instead and confirm the production alias points at the new deployment. Either way, the question is the same: is the commit that contains the bump the one serving traffic?
+
+## Step 4: Treat caches as part of the patch
+
+If an advisory involves how responses are generated or cached, a fixed server can still be fronted by a CDN holding responses produced earlier. After the deploy:
+
+- Purge the CDN for dynamic routes and any path the advisory mentions.
+- If you run a shared cache for the Next.js data cache, consider clearing it, since entries written by the old version may have been produced under the old behavior.
+- Re-check any cached auth-dependent pages with and without a session cookie.
+
+Whether a purge is necessary depends on the specific issue, which is why you read the advisory first. Purging is cheap, and being wrong the other way is not.
+
+## Step 5: Record what you did
+
+Write down the version before, the version after, the deploy time, and the verification output. If you are asked later whether a given date's exposure window was closed, you will want a timestamp rather than a recollection. A line in your change log is enough.
+
+## For teams on older minors
+
+The announcement says patches ship on the 16.5.x line, so a team on 16.3 or 16.4 is making a minor upgrade, not a patch bump. Do not skip the usual checks on caching behavior, middleware, and build output. If you cannot move today, say so explicitly, record the date you will, and consider whether a WAF rule or temporarily disabling an exposed feature reduces risk in the meantime. The advisory will say whether a mitigation exists.
+
+## Summary
+
+- Verify the installed version in every workspace, not just the root.
+- Check the version inside the built image, and gate CI on a minimum.
+- Confirm all running instances serve the commit with the bump.
+- Purge caches that may hold pre-patch responses where the advisory suggests it.
+- Keep a short record with timestamps.
+
+Sources: the Next.js blog's announcement of the December 2026 security release, and your own build and deploy output.

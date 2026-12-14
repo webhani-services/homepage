@@ -1,0 +1,82 @@
+---
+title: "Claude Code Sandbox 변경: allowNewRepositories와 Read-only가 된 Claude 본체"
+description: "12월 11일 Claude Code changelog에서 macOS용 git Repository 생성 허용 Sandbox 설정이 추가되었고, Claude Code 본체가 Sandbox 안에서 Read-only가 되었습니다. Sandbox로 Agent를 운영하는 팀이 점검할 사항을 정리합니다."
+date: "2026-12-15"
+status: "published"
+tags: ["Claude Code", "AI Agent", "Sandbox", "Security", "Developer Tooling"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-sandbox-allow-new-repositories-readonly-binary-2026-12-15"
+---
+
+12월 10일과 11일의 Claude Code changelog 항목은 짧지만, 그중 두 가지가 Sandbox와 관련됩니다. Agent를 무인으로 실행할 수 있는지는 Sandbox의 동작이 좌우하므로 지나치기 어려운 변경입니다. 이 글에서는 항목의 내용, 그로부터 추론할 수 있는 점, 팀 운영에서의 조정 방법을 정리합니다.
+
+동작에 관한 서술은 공식 changelog와 Sandbox 문서를 근거로 합니다. 새 설정에 대한 자세한 설명은 찾지 못했으므로, 추론한 부분은 그렇게 표시합니다.
+
+## 변경 사항
+
+changelog의 내용은 다음과 같습니다.
+
+- **`sandbox.allowNewRepositories`(macOS)**: 활성화하면 Sandbox 안의 명령이 프로젝트 내부에서 git Repository를 clone하거나 생성할 수 있습니다.
+- **Claude Code 본체가 Sandbox 안에서 Read-only**(macOS / Linux): 프로젝트에 Claude Code나 Agent SDK를 의존성으로 설치했다면, 패키지 업데이트는 Sandbox 밖에서 실행해야 합니다.
+- **`/release-notes`가 `/changelog`로 이름 변경**: 기존 이름도 계속 동작합니다.
+
+이름 변경은 외형상의 변화입니다. 나머지 두 가지는 Sandbox 세션이 디스크에 쓸 수 있는 범위를 바꿉니다.
+
+## Repository 생성 설정이 필요한 이유
+
+쓰기를 제한하는 Sandbox는 보통 `.git`을 특별히 보호합니다. 쓰기 가능한 `.git`은 탈출 경로가 되기 때문입니다. hook, `core.fsmonitor` 같은 config, alias는 이후 사람이나 도구가 git을 실행할 때 Sandbox 밖에서 명령을 실행하게 만들 수 있습니다. 따라서 새 `.git`을 만드는 `git clone`이나 `git init`은 엄격한 Sandbox가 가장 먼저 막는 동작입니다.
+
+정상적인 작업에서는 이것이 부담이 됩니다. Agent는 fixture를 clone하거나, 비교용 참조 Repository를 가져오거나, 테스트 Directory에서 scratch repo를 초기화합니다. 이전에는 이런 명령이 Sandbox 안에서 실패했고, Sandbox 밖에서 승인하는 방식으로 우회하는 것이 일반적이었습니다. 이는 작업에 비해 과도한 권한입니다.
+
+새 플래그는 좁은 권한을 주는 대신 더 넓은 권한으로 빠져나갈 필요를 줄이는 설계입니다. opt-in이며, changelog에 따르면 macOS 전용입니다.
+
+## 활성화할 때 감수하는 위험
+
+활성화하면 Sandbox 안의 명령이 프로젝트 아래에 새 `.git` Directory를 만들 수 있습니다. 구체적으로는 "새로 만들어진 Repository가 hook과 config를 가질 수 있고, 이후 일반 권한의 git이 그 안에서 실행될 수 있다"는 위험을 받아들이는 것입니다.
+
+비용이 적게 드는 완화책입니다.
+
+- Agent가 만든 Repository에서는 git hook을 비활성화합니다. 전역 git config에서 `core.hooksPath`를 빈 Directory로 지정하면, CI와 Agent 전용 머신에서는 거칠지만 효과적입니다.
+- Agent가 만든 Directory에서 내용을 확인하지 않고 Sandbox 밖의 shell로 `git`을 실행하지 않습니다. 내려받은 `Makefile`을 그대로 실행하지 않는 것과 같은 습관입니다.
+- 플래그는 전역이 아니라 프로젝트 단위로 활성화합니다. Repository에 commit된 설정 파일이라면 판단이 리뷰 과정에 남습니다.
+
+프로젝트 단위 설정 예시입니다. changelog 문구를 근거로 한 것이므로, 복사하기 전에 Sandbox 문서에서 현재 Key 구성을 확인하십시오.
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "allowNewRepositories": true
+  }
+}
+```
+
+Repository 하나를 한 번만 clone하면 되는 경우에는 플래그를 끈 채로 두고, 세션을 시작하기 전에 직접 clone하는 편이 더 안전합니다.
+
+## Claude 본체의 Read-only 전환이 갖는 의미
+
+두 번째 변경은 Supply Chain 관점에서 더 흥미롭습니다. Agent Process가 자기 자신의 실행 파일을 수정할 수 있다면, Prompt Injection을 받은 세션이 제한을 집행하는 도구 자체를 변조할 수 있고 그 변조가 다음 세션에도 남습니다. Sandbox 안에서 본체를 Read-only로 만들면 이 경로가 막힙니다.
+
+부작용은 changelog에 적힌 그대로입니다. Sandbox 세션 안에서 Claude Code 본체나 프로젝트 `node_modules`의 SDK를 업데이트하면 실패합니다. 영향을 받기 쉬운 경우는 두 가지입니다.
+
+1. **"의존성을 업데이트해 줘"라고 지시받은 Agent**: Agent SDK나 Claude Code 패키지가 포함되면 설치 단계가 권한 오류로 실패합니다.
+2. **CI Job**: SDK에 의존하는 프로젝트에서 Sandbox 안의 Claude Code 세션으로 `npm install`을 실행하는 경우입니다.
+
+해결은 운영 절차로 합니다. 의존성 업데이트는 일반 shell에서 실행하고, lockfile을 commit한 뒤, 그 결과 위에서 Sandbox 세션을 시작합니다. 의존성 변경은 Agent가 작업을 시작하기 전에 리뷰할 수 있어야 하므로, 일반적으로도 이 방식이 바람직합니다.
+
+## Agent SDK를 사용하는 팀에게
+
+Agent SDK를 직접 내장해서 쓴다면 도구가 쓰는 위치를 확인하십시오. 작업 전처리로 SDK 버전을 올리는 스크립트는 Sandbox 아래에서 실패하기 시작합니다. 해당 단계는 Agent 실행보다 앞선 Pipeline 단계로 옮기십시오.
+
+## 권장 사항
+
+1. **`allowNewRepositories`는 기본적으로 끈 상태로 둡니다.** scratch Repository가 일상적으로 필요한 프로젝트에서만 켜고, 설정 파일의 commit message에 이유를 남깁니다.
+2. **의존성 업데이트와 Agent 세션을 분리합니다.** 업데이트, 리뷰, lock을 먼저 하고 그 뒤에 Agent를 실행합니다.
+3. **공유 머신에서는 Agent가 만든 Repository의 hook을 비활성화합니다.**
+4. **자신의 환경에서 동작을 확인합니다.** changelog 항목은 한 줄입니다. 일회용 프로젝트에서 플래그를 켜고 `git clone`과 `git init`의 결과를 확인한 뒤 운영에 반영하십시오.
+5. **Sandbox는 방어의 한 계층으로 취급합니다.** 잘못된 명령의 영향 범위를 줄여 주지만, diff 리뷰, 인증 정보의 범위 제한, 작업 Directory에 비밀 정보를 두지 않는 일을 대체하지는 않습니다.
+
+Sandbox 옵션은 좁고 타당한 예외로 추가되는 경향이 있습니다. 하나씩은 합리적이어도 그 합계가 실제 정책이 됩니다. 분기마다 한 번은 방화벽 규칙 목록을 읽듯이 프로젝트의 Sandbox 설정을 다시 읽어 보시기 바랍니다.
+
+출처: Claude Code [changelog](https://code.claude.com/docs/en/changelog)와 [Sandbox 문서](https://code.claude.com/docs/en/sandboxing).

@@ -1,0 +1,82 @@
+---
+title: "Claude Code の Sandbox 変更: allowNewRepositories と読み取り専用になった Claude 本体"
+description: "12月11日の Claude Code changelog で、macOS 向けに git リポジトリ作成を許可する Sandbox 設定が追加され、Claude Code 本体が Sandbox 内で読み取り専用になりました。Sandbox 運用のチームが見直すべき点を整理します。"
+date: "2026-12-15"
+status: "published"
+tags: ["Claude Code", "AI Agent", "Sandbox", "セキュリティ", "開発ツール"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-sandbox-allow-new-repositories-readonly-binary-2026-12-15"
+---
+
+12月10日・11日の Claude Code changelog は短いエントリですが、そのうち2つが Sandbox に関わっています。Agent を無人で動かせるかどうかは Sandbox の挙動で決まるため、見過ごしにくい変更です。ここでは、エントリの内容、そこから推測できること、チーム運用での調整方法をまとめます。
+
+挙動に関する記述は公式の changelog と Sandbox ドキュメントに基づいています。新設定について詳しい説明は見つけられていないため、推測の部分はその旨を書きます。
+
+## 変更点
+
+changelog の内容は次のとおりです。
+
+- **`sandbox.allowNewRepositories`(macOS)**: 有効にすると、Sandbox 内のコマンドがプロジェクト内で git リポジトリを clone または作成できます。
+- **Claude Code 本体が Sandbox 内で読み取り専用に**(macOS / Linux): プロジェクトに Claude Code や Agent SDK を依存として入れている場合、パッケージの更新は Sandbox の外で実行する必要があります。
+- **`/release-notes` が `/changelog` に改名**: 旧名も引き続き使えます。
+
+改名は見た目だけの変更です。残る2つは、Sandbox 内のセッションがディスクに書ける範囲を変えます。
+
+## リポジトリ作成の設定が必要な理由
+
+書き込みを制限する Sandbox では、通常 `.git` が特別に保護されます。書き込み可能な `.git` は脱出経路になるためです。hook や `core.fsmonitor` などの config、alias は、後で人間やツールが git を実行したときに Sandbox の外でコマンドを走らせられます。したがって、新しい `.git` を作る `git clone` や `git init` は、厳格な Sandbox が真っ先にブロックする操作です。
+
+正当な作業ではこれが負担になります。Agent は fixture を clone したり、比較用に参照リポジトリを持ち込んだり、テスト用ディレクトリで scratch repo を初期化したりします。従来はそれらが Sandbox 内で失敗し、Sandbox 外での承認で回避するのが一般的でした。それでは作業に対して権限が大きすぎます。
+
+新しいフラグは、狭い権限を与える代わりに、より広い権限へ逃げる必要を減らす設計です。オプトインで、changelog によれば macOS のみです。
+
+## 有効にしたときに受け入れるリスク
+
+有効にすると、Sandbox 内のコマンドがプロジェクト配下に新しい `.git` を作れるようになります。具体的には「新しく作られたリポジトリが hook や config を持ち、後で通常権限の git がその中で実行される可能性」を受け入れることになります。
+
+低コストでできる対策です。
+
+- Agent が作ったリポジトリでは git hook を無効にします。グローバルの git config で `core.hooksPath` を空のディレクトリに向けると、CI や Agent 用マシンでは粗いですが効果的です。
+- Agent が作ったディレクトリで、中身を確認せずに Sandbox 外のシェルから `git` を実行しません。ダウンロードした `Makefile` をそのまま実行しないのと同じ習慣です。
+- フラグはグローバルではなくプロジェクト単位で有効にします。リポジトリにコミットした設定ファイルなら、判断がレビューの場に残ります。
+
+プロジェクト単位の設定例です。ここでは changelog の文面を根拠にしているため、コピーする前に Sandbox ドキュメントで現在のキー構成を確認してください。
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "allowNewRepositories": true
+  }
+}
+```
+
+1つのリポジトリを1回 clone するだけなら、フラグは無効のままにして、セッション開始前に自分で clone する方が安全です。
+
+## Claude 本体の読み取り専用化が意味すること
+
+2つ目の変更は、サプライチェーンの観点でより興味深いものです。Agent のプロセスが自分自身の実行ファイルを書き換えられると、プロンプトインジェクションを受けたセッションが制限を担うツールそのものを改変でき、その改変が次のセッションにも残ります。Sandbox 内で本体を読み取り専用にすると、この経路が塞がります。
+
+副作用は changelog に書かれているとおりで、Sandbox セッション内からの Claude Code 本体や、プロジェクトの `node_modules` にある SDK の更新が失敗します。影響を受けやすいのは次の2つです。
+
+1. **「依存関係を更新して」と指示された Agent**: Agent SDK や Claude Code のパッケージが含まれると、インストール手順が権限エラーで失敗します。
+2. **CI ジョブ**: SDK に依存するプロジェクトで、Sandbox 内の Claude Code セッションから `npm install` を実行している場合です。
+
+対処は運用面で行います。依存関係の更新は通常のシェルで実行し、lockfile をコミットしてから、その結果の上で Sandbox セッションを始めます。依存関係の変更は Agent が作業を始める前にレビューできる状態にしておくべきなので、一般的にもこちらの方が望ましい運用です。
+
+## Agent SDK を使っているチームへ
+
+Agent SDK を自前で組み込んでいる場合は、ツールの書き込み先を確認してください。タスクの前処理として SDK のバージョンを上げるスクリプトは、Sandbox 下で失敗するようになります。その手順は Agent 実行より前のパイプライン段階に移します。
+
+## 推奨する対応
+
+1. **`allowNewRepositories` は既定で無効のままにする。** scratch repository が日常的に必要なプロジェクトだけで有効にし、設定ファイルのコミットメッセージに理由を残します。
+2. **依存関係の更新と Agent セッションを分ける。** 更新、レビュー、lock を先に行い、その後で Agent を動かします。
+3. **共有マシンでは Agent が作るリポジトリの hook を無効にする。**
+4. **自分の環境で挙動を確認する。** changelog のエントリは1行です。使い捨てのプロジェクトでフラグを有効にし、`git clone` と `git init` の結果を確かめてから運用に載せてください。
+5. **Sandbox は防御の1層として扱う。** 悪いコマンドの影響範囲を狭めますが、diff のレビュー、認証情報のスコープ制限、作業ディレクトリに秘密情報を置かないことの代わりにはなりません。
+
+Sandbox のオプションは、小さく妥当な例外として追加されがちです。1つずつは合理的でも、その総和が実際のポリシーになります。四半期に一度は、ファイアウォールのルール一覧を読むのと同じ感覚で、プロジェクトの Sandbox 設定を読み返すことをおすすめします。
+
+出典: Claude Code の [changelog](https://code.claude.com/docs/en/changelog) と [Sandbox ドキュメント](https://code.claude.com/docs/en/sandboxing)。

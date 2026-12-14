@@ -1,0 +1,82 @@
+---
+title: "Claude Code Sandbox Changes: allowNewRepositories and a Read-Only Claude Binary"
+description: "The December 11 Claude Code changelog adds a macOS sandbox setting for creating git repositories and makes Claude Code's own program read-only inside the sandbox. What changes for teams that run agents in sandboxed mode."
+date: "2026-12-15"
+status: "published"
+tags: ["Claude Code", "AI Agents", "Sandbox", "Security", "Developer Tooling"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-sandbox-allow-new-repositories-readonly-binary-2026-12-15"
+---
+
+The Claude Code changelog entries from December 10 and 11 are short, but two of them touch the sandbox, and sandbox behavior is the thing that decides whether you can let an agent run unattended. This post covers what the entries say, what we infer from them, and how to adjust a team setup.
+
+Everything below about behavior comes from the official changelog and sandboxing docs. The changelog is terse, and we have not found a longer description of the new setting, so where we are inferring, we say so.
+
+## What changed
+
+Per the changelog:
+
+- **`sandbox.allowNewRepositories` (macOS).** When enabled, sandboxed commands can clone or create git repositories inside your project.
+- **Claude Code's own program is read-only inside the sandbox** on macOS and Linux. If your project installs Claude Code or the Agent SDK as a dependency, the package update has to run outside the sandbox.
+- **`/release-notes` is now `/changelog`.** The old name still works.
+
+The rename is cosmetic. The other two change what a sandboxed session can write to disk.
+
+## Why the repository setting exists
+
+A sandbox that restricts writes usually protects `.git` specially, because a writable `.git` directory is an escape route: hooks, config entries such as `core.fsmonitor`, and aliases can all execute commands later, outside the sandbox, when you or your tooling next run git. So a command like `git clone` or `git init` inside the project, which creates a new `.git`, is exactly the kind of operation a strict sandbox blocks.
+
+That is a real cost for legitimate work. Agents clone fixtures, vendor a reference repository for comparison, or initialize a scratch repo in a test directory. Before this setting, those commands failed inside the sandbox, and the usual workaround was to approve them outside it, which is a larger permission than the task needed.
+
+The new flag trades a narrow permission for fewer escapes to the broader one. It is opt-in and, per the changelog, macOS only.
+
+## The risk you accept by turning it on
+
+Enabling it lets sandboxed commands put new `.git` directories under the project. We would treat that as accepting one specific risk: a newly created repository can carry hooks and config, and something later may run git inside it with your normal privileges.
+
+Practical mitigations that cost little:
+
+- Keep git hooks disabled for repositories the agent creates. Setting `core.hooksPath` to an empty directory in your global git config is a blunt but effective option for CI and agent machines.
+- Do not run `git` in agent-created directories from an unsandboxed shell without looking first. This is the same habit as not running a downloaded `Makefile`.
+- Enable the flag per project, not globally. A settings file checked into one repository keeps the decision visible in review.
+
+A minimal project-level configuration looks like this. Check the sandboxing docs for the current key layout before copying it, since we are working from the changelog text:
+
+```json
+{
+  "sandbox": {
+    "enabled": true,
+    "allowNewRepositories": true
+  }
+}
+```
+
+If you only need one repository cloned once, leaving the flag off and cloning it yourself before the session starts is still the safer path.
+
+## Why a read-only Claude binary matters
+
+The second change is more interesting from a supply-chain view. If the agent process can rewrite its own executable, a prompt-injected session could modify the tool that enforces its restrictions, and the modification would persist into the next session. Making the program read-only inside the sandbox closes that path.
+
+The side effect is the one the changelog mentions: updating Claude Code, or an SDK installed in your project's `node_modules`, from inside a sandboxed session now fails. Two situations will hit this:
+
+1. **An agent asked to "update dependencies"** that includes the Agent SDK or the Claude Code package. The install step fails with a permission error.
+2. **A CI job** that runs `npm install` inside a sandboxed Claude Code session on a project that depends on the SDK.
+
+The fix is procedural. Run dependency updates in a normal shell, commit the lockfile, then start the sandboxed session on the result. This is also the better practice in general: dependency changes should be reviewable before an agent starts working on top of them.
+
+## A note for Agent SDK users
+
+If you build on the Agent SDK and your project vendors it, check where your tooling writes. A script that bumps the SDK version as a pre-task step will begin failing under the sandbox. Move that step ahead of the agent run in your pipeline.
+
+## What we recommend
+
+1. **Leave `allowNewRepositories` off by default.** Turn it on for projects where agents routinely need scratch repositories, and write down why in the settings file's commit message.
+2. **Split dependency updates from agent sessions.** Update, review, and lock first. Then run the agent.
+3. **Disable hooks for agent-created repositories** on shared machines.
+4. **Verify the behavior on your own setup.** The changelog entry is one line. Create a throwaway project, enable the flag, and confirm what `git clone` and `git init` do before you rely on it.
+5. **Treat the sandbox as one layer.** It reduces the blast radius of a bad command. It does not replace reviewing diffs, scoping credentials, or keeping secrets out of the working directory.
+
+Sandbox options tend to arrive as narrow, well-intentioned exceptions. Each one is reasonable alone, and the sum of them is your real policy. It is worth reading your project's sandbox settings once a quarter the way you would read a firewall rule list.
+
+Sources: Claude Code [changelog](https://code.claude.com/docs/en/changelog) and [sandboxing documentation](https://code.claude.com/docs/en/sandboxing).
