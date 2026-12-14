@@ -1,0 +1,117 @@
+---
+title: "Gemini 3.7 Flashの導入価格は12月31日まで:エージェントのコストが倍になる前に測る"
+description: "Gemini 3.7 Flashの導入価格は12月31日までと報じられており、その後は2倍になります。自社ワークロードの実コストを今のうちに測り、新料金が適用される前に打てる手を整理します。"
+date: "2026-12-12"
+status: "published"
+tags: ["LLM", "Gemini", "AI Agents", "Cost Optimization", "Observability"]
+thumbnail: ""
+author: "webhani"
+slug: "gemini-3-7-flash-intro-pricing-ends-agent-cost-budget-2026-12-12"
+---
+
+GoogleがGemini 3.7 Flashを公開したのは8月13日です。複数の報道([InfoWorld](https://www.infoworld.com/article/4209622/google-cuts-gemini-3-7-flash-prices-as-enterprise-ai-economics-diverge-and-pro-cadence-slows.html)、[eWeek](https://www.eweek.com/news/google-gemini-3-7-flash-coding-agents-pricing/))によると、導入価格は12月31日までで、入力100万トークンあたり$0.75、出力$3.75とされています。1月1日からは通常価格として入力$1.50、出力$7.50が適用されると報じられています。切り替え日を別に書いている情報源もあるので、予算に載せる前にGoogle公式の料金ページを確認してください。
+
+この数字どおりなら、同じワークロードの1月のコストは2倍です。短いプロンプトのチャット機能なら誤差かもしれません。しかし、長いコンテキストを持ちツール呼び出しを繰り返すエージェントでは、無視できない費用項目になります。本記事はモデルの優劣ではなく、日付が来る前にコストを測る方法についてです。
+
+## エージェントで影響が大きい理由
+
+エージェントのタスク単価は、1リクエストのトークン数ではありません。ステップごとのトークン数に、ステップ数を掛けたものです。しかも各ステップで履歴が再送されます。大まかなモデルは次のとおりです。
+
+```text
+task_cost ≈ Σ over steps ( input_tokens_i × price_in + output_tokens_i × price_out )
+```
+
+エージェントのループでは、毎ステップ履歴を読み直すため入力トークンが支配的になります。プロバイダ側のプロンプトキャッシュが使える構成なら状況は大きく変わるので、カタログ値ではなく、実際の運用形態で測ってください。
+
+## ステップ1:リクエスト単位でなくタスク単位で記録する
+
+月次の請求書しかないと、「どの機能が高くなったのか」に答えられません。呼び出し箇所でトークン数を記録し、タスクIDを付けます。
+
+```ts
+type Usage = { inputTokens: number; outputTokens: number; cachedInputTokens?: number };
+
+type PriceBook = { inM: number; outM: number };
+
+const PRICES: Record<string, PriceBook> = {
+  "intro":    { inM: 0.75, outM: 3.75 },
+  "standard": { inM: 1.5,  outM: 7.5 },
+};
+
+export function costUsd(u: Usage, p: PriceBook): number {
+  return (u.inputTokens * p.inM + u.outputTokens * p.outM) / 1_000_000;
+}
+
+export function recordTask(taskId: string, feature: string, steps: Usage[]) {
+  const total = steps.reduce(
+    (a, s) => ({
+      inputTokens: a.inputTokens + s.inputTokens,
+      outputTokens: a.outputTokens + s.outputTokens,
+    }),
+    { inputTokens: 0, outputTokens: 0 },
+  );
+  console.log(JSON.stringify({
+    taskId, feature, steps: steps.length, ...total,
+    costIntro: costUsd(total, PRICES.intro),
+    costStandard: costUsd(total, PRICES.standard),
+  }));
+}
+```
+
+2つの料金を並べて記録しておくと、現在のトラフィックから1月のコストが見えます。キャッシュ割引はプロバイダごとに異なるため、モデル化しない限りこれは上限の見積もりです。
+
+## ステップ2:高コストの裾野を探す
+
+平均値は問題を隠します。機能ごとに、タスク単価の95パーセンタイルと99パーセンタイルを出してください。経験上、エージェントのコスト分布は裾が重く、ループしたりリトライしたり大きなファイルを読んだりする少数の実行が、費用の大きな割合を占めます。
+
+よくある原因は次のとおりです。
+
+- **履歴が際限なく増える**: ツールの結果が永久にコンテキストに残る。
+- **ツール出力が大きすぎる**: 10行で足りる検索やファイル読み込みが数千行を返す。
+- **ステップ上限のないリトライループ**。
+
+これらを直す方が、価格交渉よりも効果が大きいことが多いです。
+
+## ステップ3:安く済む対策を入れる
+
+```ts
+const MAX_STEPS = 12;
+const MAX_TOOL_OUTPUT_CHARS = 8_000;
+
+function clampToolOutput(s: string): string {
+  return s.length <= MAX_TOOL_OUTPUT_CHARS
+    ? s
+    : s.slice(0, MAX_TOOL_OUTPUT_CHARS) + "\n[truncated]";
+}
+```
+
+- ステップ数とツール出力サイズに上限を設ける。
+- 使い終わった古いツール結果は要約するか捨てる。
+- 変わらない指示はプロンプトの先頭に置き、利用できる場合はプロバイダ側のキャッシュが効くようにする。
+- 単純な分類や抽出のステップは、十分な範囲で最も安いモデルに回し、大きなモデルは必要なステップだけに使う。
+
+## ステップ4:切り替える前に評価をやり直す
+
+価格改定は選択肢を比較するきっかけであって、自動的に乗り換える理由ではありません。代替を評価するなら自社のタスクセットを使います。公開のコーディングベンチマーク(あるメディアはGemini 3.7 Flashが43.6%、前世代が34.4%と報じています)は出発点にはなりますが、自社のプロンプト、ツール、許容できる失敗率は反映していません。
+
+最小限の比較ハーネスは次のとおりです。
+
+1. ログから実際のタスクを30〜50件選び、期待する結果を用意する。
+2. 同じツールとステップ上限で、候補モデルごとに実行する。
+3. 成功率、ステップ数、トークン数、成功1件あたりのコストを記録する。
+
+比較すべきは「成功1件あたりのコスト」です。安いモデルでもリトライが増えれば、成功あたりでは高くつくことがあります。
+
+## 12月31日までにやること
+
+1. タスク単位の使用量ログがなければ追加する。
+2. 12月のトラフィックと通常料金で、1月のコストを試算する。
+3. 高コストになりやすいパターン(履歴の肥大化、大きな出力、ステップ上限なし)を直す。
+4. 自社の評価結果をもとに、モデルやプロバイダを変えるワークロードがあるか判断する。
+5. 料金改定が請求書で初めて分かることのないよう、支出アラートを設定する。
+
+## まとめ
+
+- Gemini 3.7 Flashの導入価格は12月31日までと報じられている。改定後の料金は公式ページで確認する。
+- エージェントは、毎ステップ入力トークンが再送されるため価格変更の影響を受けやすい。
+- 自社のトラフィックでタスク単価と成功1件あたりのコストを測り、まず長いコンテキストと無制限のループを直す。
+- モデルの切り替えは、自社の評価で得た根拠にもとづいて行う。
