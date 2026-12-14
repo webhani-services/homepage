@@ -1,0 +1,94 @@
+---
+title: "Rust 1.100: Never Type이 안정화되었습니다, 테스트해야 할 것은 Fallback 변경입니다"
+description: "Rust 1.100은 Never Type(!)을 모든 Type 위치에서 쓸 수 있도록 안정화하고 Fallback 동작도 바꿨습니다. 무엇이 가능해지는지, 기존 Crate에서 무엇이 깨질 수 있는지, CI 기준 Upgrade 절차를 정리합니다."
+date: "2026-11-20"
+status: "published"
+tags: ["Rust", "Cargo", "Programming Languages", "CI/CD", "Developer Tooling"]
+thumbnail: ""
+author: "webhani"
+slug: "rust-1-100-never-type-fallback-cargo-2026-11"
+---
+
+Rust 1.100.0은 2026년 11월 12일에 릴리스되었습니다. 버전 번호도 이정표지만 핵심은 Never Type입니다. `!`는 오랫동안 함수의 반환 Type으로만 안정화되어 있었는데, 1.100에서는 모든 Type 위치에서 사용할 수 있게 되었습니다. 저희가 확인한 보도에 따르면 `std::convert::Infallible`이 `!`의 Alias가 되고, Type 추론의 Fallback 대상이 바뀌며, Cargo에도 몇 가지 개선이 포함되었습니다. 이 글은 2차 보도에 근거하므로, 대응을 결정하기 전에 공식 Release Note에서 세부 사항을 확인하시기 바랍니다.
+
+Rust로 Service를 작성하는 입장에서 기능 자체는 "있으면 좋은" 수준입니다. Toolchain을 올리기 전에 CI에서 확인해야 할 것은 Fallback 변경 쪽입니다.
+
+## `!` 안정화로 가능해지는 것
+
+`!` Type의 값은 존재할 수 없으므로, "이 경우는 일어나지 않는다"를 정확히 표현하는 Type이 됩니다. Generic 위치에서 쓸 수 있게 되면 번거로운 우회 방법 몇 가지가 필요 없어집니다. 대표적인 예는 실패할 수 있는 Trait에 대해 실패하지 않는 구현을 작성하는 경우입니다.
+
+```rust
+use std::str::FromStr;
+
+struct Slug(String);
+
+impl FromStr for Slug {
+    // 변환은 실패하지 않는다. 그 사실을 Type이 말해 준다.
+    type Err = !;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Slug(s.trim().to_lowercase().replace(' ', "-")))
+    }
+}
+
+fn main() {
+    // Error Type에 값이 존재할 수 없으므로 Err 분기에는 도달할 수 없고,
+    // 따라서 반박 불가능(irrefutable) Pattern이 허용된다.
+    let Ok(slug) = "Hello World".parse::<Slug>();
+    println!("{}", slug.0);
+}
+```
+
+지금까지는 같은 효과를 얻기 위해 빈 enum인 `Infallible`을 사용했습니다. 보도대로 `Infallible`이 `!`의 Alias가 된다면, 이를 직접 지칭하는 기존 Code는 그대로 Compile되고 두 표기는 서로 호환됩니다. 재작성을 강요하지 않고 표현력만 더하는, 바람직한 종류의 변경입니다.
+
+실용적인 이득은 API 설계에서 나타납니다. Error Type으로 Parameter화된 Generic Code, 예를 들어 `TryFrom` 구현, Channel과 Stream Adapter, 종료 상태가 있는 State Machine에서 "오류 없음", "더 이상 값 없음"을 Type으로 직접 표현할 수 있습니다.
+
+## 주의가 필요한 부분: Fallback
+
+Compiler가 Type을 추론하지 못할 때, 발산(diverging)하는 식이 관련된 일부 위치에서는 지금까지 `()`로 Fallback했습니다. 보도에 따르면 1.100에서는 이것이 `!`로 바뀌며, 2015, 2018, 2021 Edition에도 적용됩니다. 대부분의 Project에서는 눈치채지 못할 것입니다. 주의할 대상은 발산하는 식이 `()`로 Type이 정해진다는 점에 의존하는 Code와 Macro, 특히 Type Parameter가 Trait Bound로만 제약되는 Generic 호출 지점입니다.
+
+불일치는 조용한 동작 변화가 아니라 보통 Trait Bound 오류로 나타납니다. `()`가 어떤 Trait을 구현하고 있어서 Compile되던 Code가, `!`는 구현하지 않기 때문에 Compile되지 않게 되는 식입니다. 이는 바람직한 실패 방식입니다. 눈에 잘 띄고, Build 시점에 잡힙니다.
+
+따라서 위험은 자체 Crate보다 Dependency에 있습니다. 업데이트되지 않은 간접 Dependency가 Upgrade를 막을 수 있고, 이를 직접 빠르게 Patch하기는 어렵습니다.
+
+## Upgrade 체크리스트
+
+1. **고정해 둔 Toolchain을 올리기 전에 새 Toolchain을 CI에서 먼저 시험합니다.** Non-blocking Job으로 두면 주 Pipeline을 깨지 않고 실패를 확인할 수 있습니다.
+
+```yaml
+# GitHub Actions: 새 stable Toolchain 시험 Job
+jobs:
+  rust-1-100-trial:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo +1.100.0 check --workspace --all-targets --all-features
+      - run: cargo +1.100.0 test --workspace
+```
+
+2. **Feature 조합 전체를 확인합니다.** `--no-default-features`와 선택적 Dependency를 포함하십시오. 발산하는 Code는 `cfg` 뒤에 숨어 있는 경우가 많습니다.
+3. **Dependency를 먼저 업데이트한 뒤** 다시 실행합니다. 실패하는 Crate에는 이미 수정 Version이 나와 있을 가능성이 높습니다.
+4. **현재 Toolchain에서 향후 비호환성 관련 출력을 읽어 봅니다.** 이런 종류의 Fallback 변경에는 보통 Lint가 선행됩니다. Upgrade 전에 해소해 두면 전환이 순조롭습니다.
+5. **`rust-toolchain.toml`로 고정합니다.** 로컬 Build와 CI의 Version을 일치시킵니다.
+
+```toml
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+```
+
+## 살펴볼 만한 Cargo 변경
+
+1.100 관련 보도에는 Cargo가 사용되지 않는 Dependency를 보고하게 된 점, 같은 Directory를 공유하는 서로 다른 Build 설정 간 충돌을 줄이기 위해 Build Directory를 재구성한 점도 언급됩니다. 한 보고에서는 Supply Chain 방어로서 `global-min-publish-age` 설정도 언급합니다. 정확한 이름과 동작은 확인하지 못했으므로, Cargo 문서에서 확인해야 할 단서 정도로 받아들이시기 바랍니다.
+
+설명대로 동작한다면 최소 공개 경과 시간이라는 개념은 npm 생태계의 Cooldown 설정이 유용한 것과 같은 이유로 유용합니다. 악성 Release의 상당수는 몇 시간에서 며칠 안에 탐지되므로, 갓 공개된 Version을 Resolve하지 않으면 Scanner가 대응할 시간을 벌 수 있습니다. CI에서 매번 새로 Dependency를 Resolve하는 팀에게는 비용이 적은 방어책입니다.
+
+사용되지 않는 Dependency 보고는 이해하기가 더 쉽습니다. 불필요한 Crate를 정리하면 Build 시간이 줄고 감사 대상도 줄어듭니다. 그리고 Cargo 외의 Tool이 필요하지 않습니다.
+
+## webhani의 의견
+
+Rust 1.100은 대부분의 Codebase에서 쉽게 올릴 수 있고, 올린 뒤에는 Type System이 조금 더 편해집니다. 이번 주 안에 새 Toolchain으로 시험 CI Job을 돌리고, Dependency를 갱신한 다음, 고정 Version을 올리는 것이 합리적인 순서입니다. 시험은 생략하지 마십시오. 유일하게 날카로운 변경인 Fallback 동작은 Generic과 Macro를 많이 쓴 Code에서 나타나는데, 그곳은 나중에 Debug하면 비용이 큰 곳이기 때문입니다.
+
+신규 Backend Component에 Rust를 검토 중인 팀에게 이번 Release가 도입 여부의 판단을 바꾸지는 않습니다. 다만 호환성을 깨지 않으면서 오랜 빈틈을 계속 메워 가는 언어의 태도는 다시 확인할 수 있습니다. 수년간 유지보수할 Code에는 가장 중요한 성질입니다.

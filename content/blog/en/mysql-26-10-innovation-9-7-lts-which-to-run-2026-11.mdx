@@ -1,0 +1,95 @@
+---
+title: "MySQL 26.10 Innovation vs 9.7 LTS: Which Track to Run After the October Releases"
+description: "Oracle's October 2026 MySQL releases ship 26.10 Innovation alongside 9.7.4 and 8.4.13 LTS. How calendar versioning changes upgrade planning, and a low-risk way to evaluate each track."
+date: "2026-11-23"
+status: "published"
+tags: ["MySQL", "Database", "Upgrade Planning", "CI/CD", "Operations"]
+thumbnail: ""
+author: "webhani"
+slug: "mysql-26-10-innovation-9-7-lts-which-to-run-2026-11"
+---
+
+Oracle's October 2026 MySQL releases are MySQL 26.10 Innovation, 9.7.4 LTS and 8.4.13 LTS. The two LTS releases are maintenance updates; 26.10 is the one carrying new functionality. Per Oracle's announcement and secondary summaries, 26.10 adds a Health Monitor in Community Edition (disk, memory and CPU data with disk forecasting exposed through Performance Schema), the `authentication_webauthn` plugin for FIDO-based login, the MySQL REST Service as a server component, and partition-pruning information in `EXPLAIN` output.
+
+The feature list matters less than the version number. MySQL moved to calendar versioning, so "26.10" means the October 2026 Innovation release, and the old `9.x` Innovation numbering has ended. If your upgrade tooling, dashboards or runbooks assume a `major.minor` shape, this is the moment to check them.
+
+## How the tracks fit together now
+
+| Track | Example | Support model | Fit |
+| --- | --- | --- | --- |
+| LTS | 8.4.13, 9.7.4 | Long support, bug and security fixes only | Production default |
+| Innovation | 26.10.0 | Supported until the next Innovation release | Staging, early evaluation |
+
+Two practical consequences follow:
+
+- **Innovation releases expire quickly.** Running 26.10 in production commits you to quarterly upgrades. If your team cannot absorb an upgrade every three months, it is the wrong track.
+- **8.0 is already end of life** (Oracle describes it that way as of April 2026). If you still run it, the decision is not "9.7 or 26.10," it is "which LTS do I move to, and when." For most teams the answer is 8.4 as a stepping stone or 9.7 directly, after testing.
+
+Our general recommendation for production: stay on an LTS line, apply 9.7.4 or 8.4.13 as routine maintenance, and use Innovation only where you have a reason and an upgrade cadence to match.
+
+## Is anything in 26.10 a reason to switch?
+
+Possibly, depending on what you operate:
+
+- **Health Monitor in Community Edition** is useful if you currently run MySQL without a separate monitoring stack for disk and capacity forecasting. It is a first release with Linux and only basic macOS support, so keep your existing Prometheus or Grafana exporters until you have compared the numbers.
+- **WebAuthn authentication** is relevant for admin access paths, where passwordless or multifactor login for database users is hard to get today.
+- **REST Service as a server component** removes a separate Router process for simple HTTP access, which may suit internal tools. For public-facing APIs, an application layer you control is still the safer default.
+- **Partition pruning in EXPLAIN** is a small but useful debugging aid for partitioned tables.
+
+Nothing here is a reason to move a stable production workload off LTS. These are good reasons to run 26.10 in a non-production environment and see whether the next LTS will contain them.
+
+## A low-risk evaluation setup
+
+Run your existing test suite against each track in CI, and treat the Innovation job as informational. Confirm the exact image tags on the registry you use before pinning them.
+
+```yaml
+# .github/workflows/db-compat.yml (excerpt)
+jobs:
+  mysql-compat:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tag: "8.4",  experimental: false }
+          - { tag: "9.7",  experimental: false }
+          - { tag: "26.10", experimental: true }
+    services:
+      mysql:
+        image: mysql:${{ matrix.tag }}
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: app
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -ptest"
+          --health-interval=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+        env:
+          DATABASE_URL: mysql://root:test@127.0.0.1:3306/app
+```
+
+Add one startup assertion so version-parsing assumptions fail loudly instead of silently:
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'version%';
+```
+
+If your application parses the version string to enable features (ORMs and migration tools sometimes do), make sure `26.10.0` does not get interpreted as an older release or fail a `>= 8` comparison written as a string compare.
+
+## Upgrade checklist
+
+1. Inventory every place that parses or compares the server version: ORMs, migration tools, monitoring, exporters, backup scripts.
+2. Test 9.7 LTS against production-shaped data, including the slow-query log and replication if you use it.
+3. Check authentication plugin and TLS defaults in your drivers before the jump; these are the usual surprises on major upgrades.
+4. Take a verified backup and rehearse the restore, then plan rollback as a restore, since a downgrade across tracks is not a supported path in general.
+5. Decide explicitly whether any environment follows Innovation, and who owns the quarterly upgrade if so.
+
+## Summary
+
+The October releases are routine on the LTS side and informative on the Innovation side. The change worth acting on now is organizational: calendar versioning plus short-lived Innovation support means "which track are we on" must be a written decision. For most of our clients the answer is an LTS in production, and a non-blocking Innovation job in CI to see what is coming.

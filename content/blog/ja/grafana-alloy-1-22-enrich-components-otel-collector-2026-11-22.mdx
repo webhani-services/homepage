@@ -1,0 +1,73 @@
+---
+title: "Grafana Alloy 1.22：enrichコンポーネントとOpenTelemetry Collectorの更新"
+description: "Alloy 1.22はOpenTelemetry Collector v0.164.1へ更新され、loki.enrichとprometheus.enrichがパブリックプレビューになりました。本番のコレクター群をアップグレードする前の確認ポイントを整理します。"
+date: "2026-11-22"
+status: "published"
+tags: ["Grafana", "モニタリング", "OpenTelemetry", "Prometheus", "Observability"]
+thumbnail: ""
+author: "webhani"
+slug: "grafana-alloy-1-22-enrich-components-otel-collector-2026-11-22"
+---
+
+Grafana Alloy v1.22.0は2026年11月13日にリリースされました。Grafana自身の「What's new」によると、注目点は2つです。組み込みのOpenTelemetry Collectorコンポーネントが v0.164.1 に更新されたこと、そして `loki.enrich` と `prometheus.enrich` が実験的機能からパブリックプレビューに昇格したことです。まとめサイトではSQL Serverの可観測性、Kubernetesイベント収集、Kafkaオプションの追加といった記述も見られますが、一次情報のchangelogで確認できていないため、依存する前にリリースノートを確認してください。
+
+## enrichに注目する理由
+
+可観測性のコストが漏れる場所の多くはラベルです。メトリクスやログは複数のソースから来るため、メタデータが不揃いになります。あるチームは `service`、別のチームは `app` と付け、オーナーチームや環境の区分を誰も付けていない、といった状態です。対処は通常、アプリケーション側、肥大化するrelabelルール、バックエンドでのクエリ時、のどれかになりますが、いずれも満足いく形にはなりません。
+
+enrichコンポーネントを使うと、パイプライン内で参照元からラベルを付与でき、メタデータの結合を1か所に集約できます。引数はコンポーネントごとに異なり、パブリックプレビューのため変更される可能性もあります。ブログのスニペットではなく、お使いのバージョンのコンポーネントリファレンスを読んでください（この記事も例外ではありません）。
+
+Alloyパイプラインの基本形は安定しており、enrichがどこに入るかを示す意味で載せておきます。
+
+```alloy
+prometheus.scrape "app" {
+  targets    = discovery.kubernetes.pods.targets
+  forward_to = [prometheus.relabel.base.receiver]
+}
+
+prometheus.relabel "base" {
+  rule {
+    action        = "replace"
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  forward_to = [prometheus.remote_write.default.receiver]
+}
+
+prometheus.remote_write "default" {
+  endpoint {
+    url = sys.env("METRICS_URL")
+  }
+}
+```
+
+enrichの段は `relabel` と `remote_write` の間に入り、現在relabelルールで近似しているメタデータ結合の作業を引き受けます。
+
+## コレクター群アップグレードのチェックリスト
+
+Alloyの更新は、テレメトリを送るすべてのホストやPodに影響します。ライブラリのバージョンアップではなく、データベース変更に近いものとして扱ってください。
+
+1. **破壊的変更のセクションを読む。** Alloyは文書化されたリリースサイクルに従っており、破壊的変更があればバージョンごとに記載されます。
+2. **設定をオフラインで検証する。** Alloyは実行せずに設定を確認できます。
+
+   ```bash
+   alloy fmt --write config.alloy
+   alloy validate config.alloy   # お使いのバージョンのドキュメントにあるサブコマンドを使用
+   ```
+
+   バージョンにvalidateコマンドがない場合は、新しい設定でカナリアのインスタンスを起動し、ログを確認します。
+3. **まず1つの層でカナリアする。** 1つのノードプールまたは1つの環境を先に更新し、スクレイプのサンプル数とremote-writeのエラー率を1日ほど比較します。
+4. **カーディナリティの変化を見る。** 新しいOpenTelemetry Collectorがベースになると、属性の既定の扱いが変わることがあります。更新前後でアクティブなシリーズ数を比べ、急増していれば、これまで流れていなかったラベルが流れ始めたことを意味します。
+5. **ロールバックは退屈なものにしておく。** イメージタグを固定し、戻す操作を1行の変更で済むようにします。
+
+## プレビューコンポーネントを本番で使うには
+
+パブリックプレビューのコンポーネントについて重要なのは「良いか」ではなく「変更されたらどうなるか」です。私たちのルールは、失敗時の影響が見た目の問題（ラベルが付かない）にとどまる箇所で使い、構造的な問題（データ欠落）になる箇所では使わない、というものです。enrichはこの条件に合います。参照に失敗してもシリーズ自体は失われず、ラベルが欠けるだけの挙動が一般的だからです。ただしご利用のバージョンで挙動を確認し、重視するメトリクスにはアラートを設定してください。
+
+アラートのルーティングが依存するような重要ラベルは、正式版（GA）になるまでプレビューのコンポーネントに移さず、通常のrelabelルールに残してください。
+
+## webhaniの推奨
+
+すでにAlloyを使っているなら、今月中にステージングを経由して更新し、オーナーラベルが欠けて困っているログまたはメトリクスのストリーム1本でenrichを試してください。PromtailやGrafana Agentを別々に運用している場合、1.22だけを理由に移行する必要はありませんが、リリースごとに1つのコレクターへ統合する理由は強くなっています。
+
+この教訓はどのコレクターにも当てはまります。メタデータの決定は1か所に集約し、設定は出荷前にテストし、カーディナリティをリリース基準として測ること。ダッシュボードの品質は、その下にあるラベルの品質で決まります。

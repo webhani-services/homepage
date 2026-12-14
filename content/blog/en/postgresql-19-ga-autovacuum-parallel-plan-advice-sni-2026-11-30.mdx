@@ -1,0 +1,86 @@
+---
+title: "PostgreSQL 19 Is GA: Parallel Autovacuum, Plan Advice, and the Operational Changes Worth Testing"
+description: "PostgreSQL 19 was announced on November 19, 2026. Beyond the headline features, parallel autovacuum, the pg_plan_advice extension, SNI support and md5 login warnings change day-to-day operations. A practical checklist of what to measure before upgrading."
+date: "2026-11-30"
+status: "published"
+tags: ["PostgreSQL", "Database", "Performance", "Operations", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "postgresql-19-ga-autovacuum-parallel-plan-advice-sni-2026-11-30"
+---
+
+PostgreSQL 19 was announced on November 19, 2026. If you followed the betas, most of the feature list is familiar. This post is about the final release and the parts that change what a database operator does week to week, rather than a tour of every item. We have covered `REPACK CONCURRENTLY` and `WAIT FOR LSN` in earlier posts, so we skip them here.
+
+The feature descriptions below come from the official release materials and the beta notes. A third-party report says SQL/PGQ (native graph queries), which featured in the beta announcements, was reverted before the final release. We have not confirmed this ourselves, so read the official 19 release notes before planning around it.
+
+## Parallel autovacuum
+
+Autovacuum can now use parallel workers when vacuuming a table's indexes, controlled by the new `autovacuum_max_parallel_workers` setting. A scoring system also ranks which tables should be vacuumed first.
+
+Why this matters: on large, index-heavy tables, vacuum time is dominated by index passes. When vacuum runs slowly, dead tuples accumulate, bloat grows, and the next vacuum takes even longer. Parallel index vacuuming attacks the slow part directly.
+
+What to watch before you turn it up: parallel workers draw from the same pool as other background work, and more vacuum parallelism means more I/O at once. Measure on a replica of production traffic, not an idle staging box.
+
+A useful baseline to capture before the upgrade:
+
+```sql
+-- Tables where autovacuum falls behind
+SELECT relname,
+       n_dead_tup,
+       n_live_tup,
+       round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1) AS dead_pct,
+       last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_dead_tup DESC
+LIMIT 20;
+```
+
+Run it before and after. If the same tables stay at the top with older `last_autovacuum` values, the new setting did not help them, and the cause is probably something else (a long-running transaction holding back the cleanup horizon is the usual suspect).
+
+## pg_plan_advice
+
+The new `pg_plan_advice` extension lets you give the planner guidance about how to execute a query, with plan stability as the stated benefit. Many teams already know the pain: a query is fast for months, then a statistics change flips the plan and latency jumps.
+
+We would approach it conservatively:
+
+- Use it for a small number of queries where a plan flip has a documented history, not as a default.
+- Keep the advice next to the query in version control, with a comment explaining why it exists. Advice that nobody remembers adding becomes a permanent constraint the planner cannot escape.
+- Re-evaluate after major upgrades. Planner improvements in a new release may make old advice counterproductive.
+
+We have not tested the syntax in production, so consult the extension's documentation for the exact interface.
+
+## SNI support through pg_hosts.conf
+
+Server-side SNI is added via a `pg_hosts.conf` file. SNI lets one listening port present different certificates depending on the hostname the client requests. Practically, this helps when one PostgreSQL endpoint serves multiple names, or when you front several clusters with a shared address.
+
+If you terminate TLS in a proxy today only because PostgreSQL could not do this, it is worth evaluating whether you can remove a hop. As with any TLS change, test certificate rotation and client behavior with the specific drivers you run, since older drivers differ in how they send SNI.
+
+## md5 password warnings
+
+Clients now receive a warning after a successful `md5` login, part of the long move toward SCRAM. This will show up in application logs and in some monitoring setups that treat warnings as signals. Find the affected roles ahead of time:
+
+```sql
+SELECT rolname
+FROM pg_authid
+WHERE rolpassword LIKE 'md5%';
+```
+
+(This needs superuser access.) Migrating a role means setting `password_encryption = 'scram-sha-256'` and resetting the password, which requires the application to supply the new credential. Plan that as a coordinated change, not an afterthought on upgrade day.
+
+## Other changes in the release
+
+- With `io_method=worker`, the number of I/O workers now scales automatically within `io_min_workers` and `io_max_workers`. If you tuned the fixed worker count by hand on 18, revisit that tuning.
+- Logical replication can replicate sequence values, which removes a common step from major-version cutover runbooks.
+
+## Upgrade checklist
+
+1. Read the incompatibilities section of the official release notes for your current version.
+2. Capture baselines: vacuum lag, top queries by total time, replication lag.
+3. Inventory `md5` roles and plan SCRAM migration.
+4. Rebuild and test extensions against 19; extension binaries are tied to the major version.
+5. Rehearse the upgrade on a copy with production-like data and traffic.
+6. Decide on `autovacuum_max_parallel_workers` from measurements, not defaults.
+
+## Our view
+
+PostgreSQL 19 is mostly an operations release. None of the changes above is flashy, and that is the point: they reduce the amount of manual care a busy database needs. For teams still on 14, which reached end of life this month, the more urgent decision is not whether to adopt 19's features but how to get off an unsupported version. Going straight to a current major version is usually cheaper than stopping at an intermediate one, provided you give yourself time to rehearse.

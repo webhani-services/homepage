@@ -1,0 +1,91 @@
+---
+title: "Node.js 2026년 11월 Security Release: HTTPS/HTTP/2 Service를 위한 실전 Upgrade 절차"
+description: "Node.js 22.23.5, 24.22.3, 26.13.1에서 16건의 CVE가 수정되었습니다. TLS Memory 노출과 HTTP/2 Crash를 중심으로, 영향 여부를 확인하는 방법과 안전한 Rollout 절차를 정리합니다."
+date: "2026-11-22"
+status: "published"
+tags: ["Node.js", "Security", "TLS", "HTTP/2", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "nodejs-nov-2026-security-https-tls-http2-upgrade-2026-11-22"
+---
+
+2026년 11월 11일 Node.js 프로젝트는 조율된 Security Release로 26.13.1, 24.22.3, 22.23.5를 배포했습니다. 외부 보도에 따르면 수정된 CVE는 16건(High 7건, Medium 6건, Low 3건)이며, 대부분 HTTP/2와 TLS 주변입니다. 확인한 범위에서는 CISA의 Known Exploited Vulnerabilities 카탈로그에 등재되어 있지 않습니다.
+
+조사 시점에 공식 Advisory에는 접근하지 못했기 때문에, 아래 내용은 2차 자료에 기반합니다. 대응 계획을 확정하기 전에 nodejs.org의 공식 Advisory를 반드시 확인하십시오. 특히 Low 등급 항목은 자료마다 내용이 다릅니다.
+
+## 가장 중요한 두 가지 이슈
+
+**CVE-2026-123864 (High)**: HTTPS Server의 Re-entrancy 문제로 보고되었습니다. HTTP Parser의 Body Callback 안에서 길이 0의 TLS Write를 수행하면 Node가 다음 TLS Record를 너무 일찍 복호화하고, Use-After-Free를 거쳐 다른 Connection의 Memory가 노출될 수 있다는 내용입니다. 한 해설에 따르면 실제 발동 조건은 "Request Body가 끝나기 전에 `res.flushHeaders()`를 호출한 뒤 데이터와 함께 `res.end()`를 호출하는 Handler"이면서 "Body를 그대로 반환하거나 저장하는 Route"입니다. TLS를 사용하지 않는 순수 `node:http`는 영향이 없다고 보고되었습니다.
+
+**CVE-2026-123863 (High)**: 인증되지 않은 Client가 HTTP/2를 통해 Process를 Crash시킬 수 있는 문제입니다. Supervisor 없이 단일 Process로 운영하는 Service라면, 인터넷에서 재현 가능한 가용성 문제입니다.
+
+## Step 1: 실제로 실행 중인 Version 파악
+
+어떤 Image에 어떤 Version이 들어 있는지 파악하지 못한 팀이 의외로 많습니다. `package.json`이 아니라 실행 중인 Process에서 확인하십시오.
+
+```bash
+# Container 또는 Host 내부에서
+node -p "process.version"
+
+# Kubernetes Workload 전체 (Label Selector는 환경에 맞게 조정)
+kubectl get pods -l app.kubernetes.io/part-of=web -o name | while read p; do
+  echo -n "$p: "
+  kubectl exec "$p" -- node -p "process.version" 2>/dev/null
+done
+```
+
+각 Line에서 22.23.5, 24.22.3, 26.13.1 미만이라면 업데이트가 필요합니다. Node 20은 이미 EOL이므로 Patch가 제공되지 않습니다. 이번 Release는 그 Migration을 마무리해야 할 또 하나의 이유가 됩니다.
+
+## Step 2: TLS를 어디서 종료하는지 확인
+
+가장 심각한 버그는 Node 자체의 HTTPS Server에 있습니다. Load Balancer나 Reverse Proxy(ALB, nginx, Cloudflare 등)에서 TLS를 종료하고 Node에는 평문 HTTP로 연결하는 구조라면, TLS Memory 노출 경로는 성립하지 않습니다. 반면 HTTP/2는 사정이 다릅니다. Proxy가 Node로 HTTP/2를 전달하거나 Node가 직접 HTTP/2를 제공한다면 Crash 문제가 해당됩니다.
+
+직접 TLS를 종료하는 Service는 다음 grep으로 대략 찾을 수 있습니다.
+
+```bash
+grep -RInE "https\.createServer|http2\.create(Secure)?Server|createSecureServer" src/ --include=*.ts --include=*.js
+```
+
+다만 Framework는 내부적으로 같은 Code Path를 사용하므로(Fastify의 `https` 옵션, `https.createServer(app)`로 감싼 Express, Next.js Custom Server 등) Application Code에서 grep 결과가 없다고 해서 안전하다는 증거는 아닙니다.
+
+## Step 3: 일반적인 Runtime 변경처럼 Rollout
+
+Runtime Patch Release는 위험이 낮지만 0은 아닙니다. 저희가 사용하는 절차는 다음과 같습니다.
+
+1. Base Image Tag를 갱신합니다(Major만이 아니라 Patch Version까지 고정).
+2. 기존 Test Suite에 더해, 빌드된 Image에 대한 TLS Smoke Test를 한 건 실행합니다.
+3. Staging, 이어서 Production 일부(Canary)에 배포하면서 Error Rate와 Memory를 관찰합니다.
+4. 모든 Process를 재시작합니다. Disk의 Binary를 교체해도, 이미 실행 중인 Process는 이전 Version 그대로입니다.
+
+```dockerfile
+# Patch Version까지 명시적으로 고정
+FROM node:24.22.3-bookworm-slim AS runtime
+```
+
+HTTPS Service용 최소 Smoke Test 예시입니다.
+
+```ts
+import { request } from "node:https";
+
+request({ host: "staging.example.com", path: "/healthz", method: "GET" }, (res) => {
+  console.log(res.statusCode, process.version);
+  res.resume();
+}).end();
+```
+
+이는 Upgrade 이후에도 Handshake와 Routing이 정상 동작하는지 확인하는 용도이며, 취약점 재현 테스트가 아닙니다. Production에서 취약점 자체를 시험하는 것은 권장하지 않습니다.
+
+## 오늘 Patch할 수 없는 경우
+
+임시로 노출을 줄이는 방법입니다.
+
+- Proxy에서 TLS를 종료하여 Node의 HTTPS 경로가 인터넷에서 도달하지 않도록 합니다.
+- 필요하지 않다면 Node로 향하는 HTTP/2를 비활성화합니다.
+- Kubernetes, systemd, PM2 등이 Crash된 Process를 재시작하는지, 그리고 Replica가 둘 이상인지 확인합니다.
+- 인터넷에 공개된 HTTPS Server에서 Memory 노출이 의심된다면 TLS Private Key 교체를 검토합니다. 공개된 악용 보고는 없지만, 의심을 안고 가는 것보다 Key를 교체하는 비용이 훨씬 낮습니다.
+
+## webhani의 의견
+
+화려한 이야기는 아니지만, 바로 그 점이 핵심입니다. 이런 Release에서 진짜 위험한 것은 버그 자체보다 "어디서 어떤 Version이 돌고 있는지 아무도 답하지 못하는" 상태입니다. "우리는 24.22.3인가요?"에 답하는 데 몇 분 이상 걸린다면, 먼저 그 Inventory 문제부터 해결하십시오. 이후의 모든 Advisory 대응에서 효과가 나타납니다.
+
+또한 Runtime Patch Release는 Renovate나 Dependabot으로 Dockerfile을 대상으로 CI에 자동으로 흘려보내고, 사람이 판단하는 것은 Major 변경만으로 한정하는 운영 규칙을 권장합니다.

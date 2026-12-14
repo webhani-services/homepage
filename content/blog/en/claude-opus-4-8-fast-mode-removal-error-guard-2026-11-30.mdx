@@ -1,0 +1,117 @@
+---
+title: "Opus 4.8 Fast Mode Ends Today: Make Sure Your Requests Fail Soft, Not Hard"
+description: "Fast mode for Claude Opus 4.8 is scheduled for removal on November 30, 2026, and requests that still ask for it are reported to return errors rather than fall back. A short guide to finding the call sites, adding a safe fallback, and re-checking cost."
+date: "2026-11-30"
+status: "published"
+tags: ["Claude", "LLM", "Anthropic", "API", "Cost Management"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-opus-4-8-fast-mode-removal-error-guard-2026-11-30"
+---
+
+Fast mode for Claude Opus 4.8 was deprecated on October 30, 2026, and the removal date is today, November 30. Opus 4.8 itself stays available. Only the faster, higher-priced serving option goes away.
+
+The detail that deserves attention is the failure mode. According to secondary coverage of Anthropic's deprecation notice, requests that still ask for fast mode on Opus 4.8 return an error instead of quietly running at standard speed. That is different from how an earlier model's fast mode was reportedly retired. We could not reach Anthropic's release notes directly while writing this, so confirm the dates and behavior against the official platform documentation before acting on anything below.
+
+## Why an error is worse than a slowdown
+
+A silent fallback to standard speed would only change latency and price. A hard error changes availability. If a user-facing feature, a batch job, or an agent loop sends a request with the fast option and gets a 4xx back, the feature is down until someone ships a change.
+
+Typical places this hides:
+
+- A shared client wrapper that sets the speed option for every call "because latency matters".
+- A single feature flag or environment variable that was turned on during a launch and never revisited.
+- Claude Code or Agent SDK settings in CI that pin the model and the fast option.
+- Internal tools that copy a request template from another team.
+
+## Step 1: find every call site
+
+Search for the option and for the model ID. Both matter, because the option may be set in a config file rather than in code.
+
+```bash
+# Code, config, CI definitions, and docs
+rg -n --hidden -g '!node_modules' -g '!.git' \
+  -e 'claude-opus-4-8' \
+  -e '"speed"\s*:\s*"fast"' \
+  -e 'speed:\s*"fast"' \
+  -e 'FAST_MODE'
+```
+
+Also check your gateway or proxy configuration if you route model traffic through one. Per-model overrides defined there will not show up in application code.
+
+## Step 2: centralize the decision
+
+If the speed option is scattered across the codebase, this is a good moment to give it one owner. A small request builder keeps the policy in one place:
+
+```ts
+type Speed = "standard" | "fast";
+
+interface ModelPolicy {
+  model: string;
+  speed: Speed;
+}
+
+// One place to change when providers retire or add options.
+const POLICY: Record<"interactive" | "batch", ModelPolicy> = {
+  interactive: { model: "claude-opus-5-5", speed: "fast" },
+  batch: { model: "claude-opus-4-8", speed: "standard" },
+};
+
+export function buildRequest(kind: keyof typeof POLICY) {
+  const { model, speed } = POLICY[kind];
+  return {
+    model,
+    // Only include the option when it is actually requested.
+    ...(speed === "fast" ? { speed } : {}),
+  };
+}
+```
+
+The exact request field and any required beta header come from the SDK version you use, so treat the field name above as a placeholder and check the current API reference. The structural point stands regardless: the option should be derived from a policy object, not typed into dozens of call sites.
+
+## Step 3: add a guarded retry for the transition
+
+For a few days after a removal, it is reasonable to make a request that fails because of the retired option retry once without it. Do this narrowly. Retrying every error hides real problems and can double your spend.
+
+```ts
+async function createMessage(client: Client, params: Params) {
+  try {
+    return await client.messages.create(params);
+  } catch (err) {
+    if (isRetiredOptionError(err) && params.speed === "fast") {
+      const { speed, ...rest } = params;
+      logger.warn("fast mode rejected; retrying at standard speed");
+      return client.messages.create(rest);
+    }
+    throw err;
+  }
+}
+```
+
+`isRetiredOptionError` should match on the specific status code and error type the API returns, not on a message substring that may change. Log every fallback, then use the log as your list of call sites you missed. Remove the guard once the log stays quiet for a week.
+
+## Step 4: decide whether you still need fast at all
+
+The reported replacement path is Opus 5.5, which is said to offer its own fast option. Secondary sources quote it at $8 input and $40 output per million tokens against $5 and $25 for standard Opus 4.8. Treat those figures as unverified and read the current pricing page.
+
+Before moving a workload to a faster, pricier tier, ask whether latency is actually the constraint:
+
+- **Interactive, user waiting:** fast serving can be worth the premium. Measure time to first token and total time with real prompts, not a short benchmark.
+- **Agent loops with many tool calls:** most of the wall-clock time is often tool execution and network, not generation. Faster tokens may move total time very little.
+- **Batch and background work:** nobody is waiting. Standard speed, or a batch endpoint, is the cheaper default.
+
+We have seen teams enable fast mode globally during a demo period and keep paying for it on workloads where nobody could tell the difference.
+
+## Step 5: re-check cost after the change
+
+Any model or speed change moves the bill in ways that are easy to miss in a code review. After you ship the change, compare a week of usage before and after, split by feature. If you do not tag requests by feature today, this is a cheap time to start; a single metadata field on each request is enough to answer "what did this feature cost us".
+
+## Checklist
+
+1. Search code, config, CI, and gateway settings for the model ID and the fast option.
+2. Move the option into one policy object.
+3. Add a narrow, logged fallback for the transition week.
+4. Decide per workload whether fast serving is worth its price.
+5. Compare spend and latency before and after, per feature.
+
+Deprecations with a hard date are one of the few predictable sources of production incidents in LLM-backed systems. The fix is rarely difficult. Finding every place that needs it is the part worth doing before the deadline, and today is the deadline.

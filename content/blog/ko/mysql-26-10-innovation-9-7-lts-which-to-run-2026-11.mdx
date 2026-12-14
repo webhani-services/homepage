@@ -1,0 +1,95 @@
+---
+title: "MySQL 26.10 Innovation과 9.7 LTS: 10월 Release 이후 어느 Track을 운영할 것인가"
+description: "Oracle의 2026년 10월 MySQL Release는 26.10 Innovation과 9.7.4·8.4.13 LTS입니다. Calendar Versioning이 Upgrade 계획에 미치는 영향과 각 Track을 낮은 위험으로 평가하는 방법을 정리합니다."
+date: "2026-11-23"
+status: "published"
+tags: ["MySQL", "Database", "Upgrade Planning", "CI/CD", "Operations"]
+thumbnail: ""
+author: "webhani"
+slug: "mysql-26-10-innovation-9-7-lts-which-to-run-2026-11"
+---
+
+Oracle의 2026년 10월 MySQL Release는 MySQL 26.10 Innovation, 9.7.4 LTS, 8.4.13 LTS입니다. 두 LTS는 Maintenance Update이고, 새 기능을 담은 것은 26.10입니다. Oracle의 공지와 2차 요약에 따르면 26.10에는 Community Edition의 Health Monitor(Disk, Memory, CPU 정보와 Disk 용량 예측을 Performance Schema로 노출), FIDO 기반 로그인을 위한 `authentication_webauthn` Plugin, Server Component로 동작하는 MySQL REST Service, `EXPLAIN` 출력의 Partition Pruning 정보 등이 추가되었습니다.
+
+그런데 기능 목록보다 중요한 것은 Version 번호입니다. MySQL은 Calendar Versioning으로 전환했고, "26.10"은 2026년 10월의 Innovation Release를 뜻합니다. 기존의 `9.x` Innovation 번호 체계는 끝났습니다. Upgrade 도구, Dashboard, Runbook이 `major.minor` 형태를 전제로 한다면 지금이 점검할 시점입니다.
+
+## 현재 Track 정리
+
+| Track | 예 | 지원 모델 | 적합한 용도 |
+| --- | --- | --- | --- |
+| LTS | 8.4.13, 9.7.4 | 장기 지원, Bug와 Security 수정만 | 운영 환경 기본값 |
+| Innovation | 26.10.0 | 다음 Innovation Release까지 지원 | Staging, 조기 평가 |
+
+실무적인 의미는 두 가지입니다.
+
+- **Innovation은 수명이 짧습니다.** 26.10을 운영에 쓰면 분기마다 Upgrade해야 합니다. 3개월마다 Upgrade를 소화할 수 없는 팀에는 맞지 않습니다.
+- **8.0은 이미 EOL입니다**(Oracle은 2026년 4월 기준으로 그렇게 설명합니다). 아직 8.0을 쓰고 있다면 "9.7이냐 26.10이냐"가 아니라 "어느 LTS로 언제 옮길 것인가"가 논점입니다. 대개는 8.4를 경유하거나, 검증 후 9.7로 바로 이동합니다.
+
+운영 환경에 대한 기본 방침은 LTS에 머무르고, 9.7.4나 8.4.13을 정기 Maintenance로 적용하며, Innovation은 목적과 Upgrade 주기가 있을 때만 쓰는 것입니다.
+
+## 26.10으로 옮길 이유가 있는가
+
+운영 내용에 따라 있을 수 있습니다.
+
+- **Community Edition의 Health Monitor**는 Disk와 용량 예측을 위한 별도 Monitoring 환경 없이 MySQL을 운영하는 경우에 유용합니다. 첫 Release라서 Linux 외에 macOS는 기본 수준만 지원하므로, 수치를 비교해 볼 수 있을 때까지는 기존 Prometheus/Grafana Exporter를 유지하십시오.
+- **WebAuthn 인증**은 Database 사용자의 Passwordless/다중 인증이 어려운 관리 경로에서 의미가 있습니다.
+- **Server Component로서의 REST Service**는 단순한 HTTP 접근을 위해 Router Process를 따로 두지 않아도 되므로 사내 도구에 어울릴 수 있습니다. 외부 공개 API에는 직접 관리하는 Application Layer가 여전히 더 안전한 기본값입니다.
+- **EXPLAIN의 Partition Pruning 표시**는 Partitioned Table을 디버깅할 때 작지만 쓸모 있습니다.
+
+안정적으로 운영 중인 Workload를 LTS에서 옮길 이유는 되지 않습니다. 비운영 환경에서 26.10을 돌려 보고, 다음 LTS에 이 기능들이 들어갈지 가늠하는 용도가 적절합니다.
+
+## 낮은 위험의 평가 구성
+
+기존 Test Suite를 각 Track에 대해 CI에서 실행하고, Innovation Job은 참고용으로 취급합니다. 고정할 Image Tag는 사용하는 Registry에서 실제로 존재하는지 확인하십시오.
+
+```yaml
+# .github/workflows/db-compat.yml (발췌)
+jobs:
+  mysql-compat:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tag: "8.4",  experimental: false }
+          - { tag: "9.7",  experimental: false }
+          - { tag: "26.10", experimental: true }
+    services:
+      mysql:
+        image: mysql:${{ matrix.tag }}
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: app
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -ptest"
+          --health-interval=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+        env:
+          DATABASE_URL: mysql://root:test@127.0.0.1:3306/app
+```
+
+Version 해석에 대한 가정이 조용히 깨지지 않도록, 시작 시점에 확인을 하나 넣어 두면 좋습니다.
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'version%';
+```
+
+Application이 Version 문자열을 해석해 기능을 켜고 끈다면(ORM이나 Migration 도구가 그러기도 합니다), `26.10.0`이 오래된 Release로 해석되거나 문자열 비교로 작성된 `>= 8` 조건에서 실패하지 않는지 확인하십시오.
+
+## Upgrade 체크리스트
+
+1. Server Version을 해석·비교하는 모든 지점을 찾아냅니다(ORM, Migration 도구, Monitoring, Exporter, Backup Script).
+2. 운영과 유사한 Data로 9.7 LTS를 검증합니다. Slow Query Log나 Replication을 쓴다면 함께 포함합니다.
+3. 큰 Version 간 이동에서 자주 문제가 되는 인증 Plugin과 TLS 기본값을 Driver 측에서 미리 확인합니다.
+4. 검증된 Backup을 확보하고 Restore를 예행연습합니다. Track을 넘나드는 Downgrade는 일반적으로 지원되지 않으므로 Rollback은 Restore로 계획합니다.
+5. Innovation을 따라가는 환경이 있는지, 있다면 분기별 Upgrade를 누가 맡는지 명시적으로 정합니다.
+
+## 정리
+
+10월 Release는 LTS 쪽에서는 정례적이고, Innovation 쪽에서는 앞으로를 가늠할 자료입니다. 지금 대응해야 할 변화는 조직 측면에 있습니다. Calendar Versioning과 짧은 Innovation 지원 기간 때문에 "어느 Track을 쓰는가"는 문서화된 의사결정이어야 합니다. 대부분의 고객에게는 운영은 LTS, CI에는 실패를 허용하는 Innovation Job을 두어 앞으로의 변화를 확인하는 구성을 권합니다.

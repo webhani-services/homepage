@@ -1,0 +1,101 @@
+---
+title: "PostgreSQL 18.7 and 52 CVEs: Why Extension Rebuilds Are Part of the Patch"
+description: "The November 12 PostgreSQL minor releases fix 52 vulnerabilities, including CVE-2026-6460, and end support for version 14. The server upgrade is the easy half; here is how to handle the extensions and the version 14 question."
+date: "2026-11-20"
+status: "published"
+tags: ["PostgreSQL", "Security", "Database", "Operations", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "postgresql-18-7-52-cves-extension-rebuild-2026-11"
+---
+
+On November 12, 2026 the PostgreSQL project shipped 18.7, 17.12, 16.16, 15.20 and 14.25, together with the second release candidate of PostgreSQL 19. The security notes list 52 vulnerabilities and more than 140 other bug fixes. None are rated critical, but the headline item, CVE-2026-6460, is a type confusion bug that can let a user with object-creation rights execute code on the database server. Reported CVSS is 8.8. Public reporting says it has not been seen exploited, and it is not in CISA's Known Exploited Vulnerabilities catalog as of the coverage we reviewed.
+
+Two details make this release different from a routine minor update: C-language extensions need attention, and 14.25 is the last release for PostgreSQL 14.
+
+## What the CVE needs from you
+
+The main trigger reported for CVE-2026-6460 is `ALTER ... SET DATA TYPE`, with other DDL paths possible. The attacker needs enough privilege to create or alter objects, which narrows exposure on well-run systems but not on shared ones: multi-tenant schemas, CI databases with permissive roles, and applications that run migrations with a powerful account.
+
+The part that catches teams out is what the release notes say about extensions. Full protection reportedly requires rebuilding C-language extensions against the patched server, and some extensions may need source changes. One advisory also notes that extensions built for the new minor release can fail to load on older servers, and that extension packages in the project's RPM repositories now depend on the new version. Practically, you should upgrade the server and every compiled extension in one change, never one without the other.
+
+Verify the exact wording in the official advisory at postgresql.org before you finalize your plan; we have summarized secondary reporting here.
+
+## Step 1: Inventory what is actually installed
+
+Start by listing what is loaded and which shared libraries back C functions in each database.
+
+```sql
+SELECT version();
+
+-- Installed extensions and their versions
+SELECT extname, extversion FROM pg_extension ORDER BY extname;
+
+-- Shared libraries referenced by C-language functions
+SELECT DISTINCT p.probin
+FROM pg_proc p
+WHERE p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'c')
+  AND p.probin IS NOT NULL
+ORDER BY 1;
+```
+
+Run this in every database, not only the default one, because extensions are per database. Compare the list against what your package manager or Dockerfile installs. Anything built from source, or pulled from a third-party repository, is where a rebuild is most likely to be missed.
+
+## Step 2: Upgrade the server and extensions together
+
+For container deployments, the cleanest approach is to rebuild the image so that the server and extension binaries come from the same build.
+
+```dockerfile
+# Pin the patched minor explicitly; avoid floating tags in production
+FROM postgres:18.7
+
+# Rebuild or reinstall compiled extensions against this server's headers
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-server-dev-18 build-essential \
+ && make -C /src/my_ext install \
+ && apt-get purge -y postgresql-server-dev-18 build-essential \
+ && rm -rf /var/lib/apt/lists/*
+```
+
+For package-based hosts, update the server package and the extension packages in the same transaction, then restart. A minor upgrade does not change the on-disk format, so there is no dump and restore, but `pg_upgrade` is not what you are looking for here. A restart is, and you should plan its window.
+
+After the restart, check:
+
+```sql
+SHOW server_version;
+SELECT extname, extversion FROM pg_extension ORDER BY extname;
+```
+
+Then run the application's migration and smoke tests against a staging copy that includes the same extensions as production. A load failure typically shows up at the first call into the library, which is exactly what a smoke test exercises.
+
+## Step 3: Reduce the blast radius regardless
+
+Even after patching, the CVE is a reminder that DDL privilege is code-execution-adjacent. A few inexpensive controls:
+
+```sql
+-- Newer defaults already do this, but older databases may not
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
+-- Run application migrations with a dedicated role, not a superuser
+-- and keep the runtime role without CREATE / ALTER rights
+```
+
+Separate the migration role from the runtime role, and make sure CI databases are not reachable with production credentials.
+
+## The version 14 question
+
+14.25 is the final release for PostgreSQL 14, so any 14.x system now stops receiving security fixes. If you are still on 14, this release is both a patch and a deadline. Move to a supported major version; for most teams that means 17 or 18. The sequence we usually recommend is:
+
+1. Patch to 14.25 now, so the known 52 issues are closed while you plan.
+2. Rehearse the major upgrade on a production-sized copy, including extensions, with `pg_upgrade` or logical replication depending on your downtime budget.
+3. Check that each extension has a build for the target major version before you commit to a date.
+
+We have covered the full 14 end-of-life runbook in earlier posts; this release simply removes the option of waiting.
+
+## Takeaways
+
+- Treat this as a coordinated server-plus-extension change, not a package bump.
+- Inventory extensions per database before patching, and keep the list in your runbook.
+- Verify the advisory text directly; details on extension handling are the part most likely to vary by distribution.
+- Separate migration and runtime roles so DDL-level bugs matter less next time.
+- If you are on 14, patch now and schedule the major upgrade, because there will be no further fixes.

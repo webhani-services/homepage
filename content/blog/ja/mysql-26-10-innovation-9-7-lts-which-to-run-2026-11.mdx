@@ -1,0 +1,95 @@
+---
+title: "MySQL 26.10 InnovationとLTS 9.7:10月リリース後にどのトラックを使うか"
+description: "Oracleの2026年10月MySQLリリースは、26.10 Innovationと9.7.4・8.4.13 LTSです。カレンダーバージョニングがアップグレード計画に与える影響と、各トラックを低リスクで評価する方法を整理します。"
+date: "2026-11-23"
+status: "published"
+tags: ["MySQL", "Database", "Upgrade Planning", "CI/CD", "Operations"]
+thumbnail: ""
+author: "webhani"
+slug: "mysql-26-10-innovation-9-7-lts-which-to-run-2026-11"
+---
+
+Oracleの2026年10月のMySQLリリースは、MySQL 26.10 Innovation、9.7.4 LTS、8.4.13 LTSの3つです。2つのLTSはメンテナンス更新で、新機能を含むのは26.10です。Oracleの告知と二次的なまとめによると、26.10ではCommunity EditionにHealth Monitor(ディスク・メモリ・CPUの情報とディスク容量の予測をPerformance Schemaで公開)、FIDOベースのログインに使える `authentication_webauthn` プラグイン、サーバーコンポーネントとして動くMySQL REST Service、`EXPLAIN` 出力でのパーティションプルーニング情報などが加わっています。
+
+ただ、機能一覧よりも注目すべきはバージョン番号です。MySQLはカレンダーバージョニングに移行し、「26.10」は2026年10月のInnovationリリースを意味します。従来の `9.x` というInnovationの番号付けは終わりました。アップグレードツールやダッシュボード、Runbookが `major.minor` の形式を前提にしているなら、いま確認しておくタイミングです。
+
+## 現在のトラックの整理
+
+| トラック | 例 | サポートモデル | 向いている用途 |
+| --- | --- | --- | --- |
+| LTS | 8.4.13、9.7.4 | 長期サポート。修正はバグとセキュリティのみ | 本番の標準 |
+| Innovation | 26.10.0 | 次のInnovationリリースまでサポート | ステージング、早期評価 |
+
+実務上の含意は2点です。
+
+- **Innovationの寿命は短い。** 26.10を本番で使うなら、四半期ごとのアップグレードが前提になります。3か月ごとのアップグレードを吸収できないチームには向きません。
+- **8.0はすでにEOL**(Oracleは2026年4月時点でそう説明しています)。まだ8.0を使っているなら、「9.7か26.10か」ではなく「どのLTSにいつ移るか」が論点です。多くの場合は、8.4を経由するか、検証のうえ9.7に直接移る形になります。
+
+本番についての基本方針は、LTSにとどまり、9.7.4や8.4.13を通常のメンテナンスとして適用し、Innovationは目的と更新サイクルがある場合に限って使うことです。
+
+## 26.10に乗り換える理由はあるか
+
+運用内容によっては、あり得ます。
+
+- **Community EditionのHealth Monitor**は、ディスクや容量予測のための監視基盤を別途持たずにMySQLを運用している場合に役立ちます。初版でLinuxに加えmacOSは基本的なサポートのみなので、数値を比較できるまでは既存のPrometheus/Grafana exporterを残してください。
+- **WebAuthn認証**は、データベースユーザーのパスワードレス/多要素認証が難しい管理系の経路で意味があります。
+- **サーバーコンポーネントとしてのREST Service**は、単純なHTTPアクセスのためにRouterプロセスを別途立てずに済むため、社内ツールには合うかもしれません。公開APIでは、自分たちで管理するアプリケーション層のほうが依然として安全な既定です。
+- **EXPLAINでのパーティションプルーニング表示**は、パーティションテーブルのデバッグで地味に便利です。
+
+安定稼働中の本番ワークロードをLTSから動かす理由にはなりません。非本番で26.10を動かし、次のLTSにこれらが入るかを見極める材料にするのが妥当です。
+
+## 低リスクな評価の構成
+
+既存のテストスイートを各トラックに対してCIで実行し、Innovationのジョブは参考情報として扱います。固定するイメージタグは、利用するレジストリで実在を確認してください。
+
+```yaml
+# .github/workflows/db-compat.yml(抜粋)
+jobs:
+  mysql-compat:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { tag: "8.4",  experimental: false }
+          - { tag: "9.7",  experimental: false }
+          - { tag: "26.10", experimental: true }
+    services:
+      mysql:
+        image: mysql:${{ matrix.tag }}
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: app
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -ptest"
+          --health-interval=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+        env:
+          DATABASE_URL: mysql://root:test@127.0.0.1:3306/app
+```
+
+バージョン解析の前提が静かに壊れないよう、起動時に確認を1つ入れておくと安心です。
+
+```sql
+SELECT VERSION();
+SHOW VARIABLES LIKE 'version%';
+```
+
+アプリケーションがバージョン文字列を解析して機能を切り替えている場合(ORMやマイグレーションツールが行うことがあります)、`26.10.0` が古いリリースと解釈されたり、文字列比較で書かれた `>= 8` の判定に失敗したりしないか確認してください。
+
+## アップグレードのチェックリスト
+
+1. サーバーバージョンを解析・比較している箇所をすべて洗い出す(ORM、マイグレーションツール、監視、exporter、バックアップスクリプト)。
+2. 本番相当のデータで9.7 LTSを検証する。スロークエリログやレプリケーションを使っていればそれも含める。
+3. 大きなバージョン間の更新で驚きやすい、認証プラグインとTLSの既定値をドライバー側で事前に確認する。
+4. 検証済みバックアップを取り、リストアを予行演習する。トラックをまたぐダウングレードは一般にサポートされないため、ロールバックはリストアとして計画する。
+5. Innovationに追従する環境があるか、あるなら四半期ごとのアップグレードを誰が担当するかを明示的に決める。
+
+## まとめ
+
+10月のリリースは、LTSについては定例、Innovationについては先を見る材料です。いま対応すべき変化は組織面にあります。カレンダーバージョニングとInnovationの短いサポート期間により、「どのトラックに乗るか」は文書化された意思決定である必要があります。多くのお客様には、本番はLTS、CIには失敗を許容するInnovationジョブを置いて先の動きを確認する、という構成を勧めています。

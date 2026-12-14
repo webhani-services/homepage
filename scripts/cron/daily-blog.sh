@@ -151,8 +151,7 @@ claude -p "$(cat <<'PROMPT'
    - 生成された MDX ファイルをすべて `git add`
    - Commit メッセージ: "add daily blog posts: {YYYY-MM-DD}"
    - 作成した Branch に push
-   - Draft PR を作成 (base: `master`, title: "Daily blog posts: {YYYY-MM-DD}")
-   - PR の body には生成した Topic 一覧とファイルパスを記載すること
+   - PR は作成しないこと (Script 側で作成する)
 
 ## 重要なルール
 
@@ -182,13 +181,32 @@ fi
 
 echo "SUCCESS: Daily blog generation completed." | tee -a "${LOG_FILE}"
 
+# === Draft PR を作成 (Claude の非対話 Session では gh pr create が承認待ちで止まるため Script 側で実行) ===
+if ! git rev-parse --verify "origin/${BRANCH_NAME}" >/dev/null 2>&1 && ! git fetch origin "${BRANCH_NAME}" >> "${LOG_FILE}" 2>&1; then
+  echo "ERROR: Branch ${BRANCH_NAME} was not pushed to remote." | tee -a "${LOG_FILE}"
+  exit 1
+fi
+if [ -z "$(gh pr list --head "${BRANCH_NAME}" --state open --json number --jq '.[0].number')" ]; then
+  PR_BODY_FILE=$(mktemp)
+  {
+    echo "## Daily blog posts: ${DATE}"
+    echo ""
+    echo "### Files"
+    echo ""
+    git diff --name-only "origin/master...origin/${BRANCH_NAME}" | sed 's/^/- `/; s/$/`/'
+  } > "${PR_BODY_FILE}"
+  gh pr create --draft --base master --head "${BRANCH_NAME}" \
+    --title "Daily blog posts: ${DATE}" --body-file "${PR_BODY_FILE}" 2>&1 | tee -a "${LOG_FILE}"
+  rm -f "${PR_BODY_FILE}"
+fi
+
 # === PR 番号を取得 ===
 echo "Fetching PR number for branch: ${BRANCH_NAME}..." | tee -a "${LOG_FILE}"
 PR_NUMBER=$(gh pr list --head "${BRANCH_NAME}" --json number --jq '.[0].number' 2>&1)
 
 if [ -z "${PR_NUMBER}" ] || [ "${PR_NUMBER}" = "null" ]; then
-  echo "WARNING: No PR found for branch ${BRANCH_NAME}. Skipping CI check and merge." | tee -a "${LOG_FILE}"
-  exit 0
+  echo "ERROR: No PR found for branch ${BRANCH_NAME}." | tee -a "${LOG_FILE}"
+  exit 1
 fi
 
 echo "Found PR #${PR_NUMBER}" | tee -a "${LOG_FILE}"

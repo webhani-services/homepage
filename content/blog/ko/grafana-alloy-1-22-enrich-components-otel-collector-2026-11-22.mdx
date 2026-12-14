@@ -1,0 +1,73 @@
+---
+title: "Grafana Alloy 1.22: Enrich Component와 OpenTelemetry Collector 업데이트"
+description: "Alloy 1.22는 OpenTelemetry Collector v0.164.1로 갱신되었고, loki.enrich와 prometheus.enrich가 Public Preview로 승격되었습니다. 운영 중인 Collector Fleet을 Upgrade하기 전에 확인할 사항을 정리합니다."
+date: "2026-11-22"
+status: "published"
+tags: ["Grafana", "Monitoring", "OpenTelemetry", "Prometheus", "Observability"]
+thumbnail: ""
+author: "webhani"
+slug: "grafana-alloy-1-22-enrich-components-otel-collector-2026-11-22"
+---
+
+Grafana Alloy v1.22.0은 2026년 11월 13일에 릴리스되었습니다. Grafana의 "What's new" 게시물에 따르면 주목할 변경은 두 가지입니다. 내장 OpenTelemetry Collector Component가 v0.164.1로 갱신되었고, `loki.enrich`와 `prometheus.enrich`가 Experimental에서 Public Preview로 승격되었습니다. 집계 사이트에는 SQL Server Observability, Kubernetes Event 수집, Kafka 옵션 추가 등의 설명도 있지만 1차 Changelog로 확인하지 못했으므로, 의존하기 전에 Release Note를 확인하십시오.
+
+## Enrich에 주목하는 이유
+
+Observability 비용이 새는 곳은 대부분 Label입니다. Metric과 Log는 여러 Source에서 들어오기 때문에 Metadata가 제각각입니다. 어떤 팀은 `service`, 다른 팀은 `app`이라고 붙이고, 담당 Team이나 환경 구분은 아무도 붙이지 않는 식입니다. 보통은 Application 안에서, 계속 커지는 Relabel Rule에서, 또는 Backend의 Query 시점에서 해결하려 하지만 어느 쪽도 만족스럽지 않습니다.
+
+Enrich Component를 사용하면 Pipeline 안에서 조회 Source로부터 Label을 추가할 수 있어, Metadata 결합을 한 곳으로 모을 수 있습니다. 인자는 Component마다 다르고 Public Preview이므로 변경될 수 있습니다. Blog의 Snippet이 아니라 사용 중인 Version의 Component Reference를 읽으십시오(이 글도 예외가 아닙니다).
+
+Alloy Pipeline의 기본 형태는 안정적이며, Enrich가 들어갈 위치를 보여주기 위해 싣습니다.
+
+```alloy
+prometheus.scrape "app" {
+  targets    = discovery.kubernetes.pods.targets
+  forward_to = [prometheus.relabel.base.receiver]
+}
+
+prometheus.relabel "base" {
+  rule {
+    action        = "replace"
+    source_labels = ["__meta_kubernetes_namespace"]
+    target_label  = "namespace"
+  }
+  forward_to = [prometheus.remote_write.default.receiver]
+}
+
+prometheus.remote_write "default" {
+  endpoint {
+    url = sys.env("METRICS_URL")
+  }
+}
+```
+
+Enrich 단계는 `relabel`과 `remote_write` 사이에 들어가서, 현재 Relabel Rule로 흉내 내고 있는 Metadata 결합 작업을 대신하게 됩니다.
+
+## Collector Fleet Upgrade 체크리스트
+
+Alloy 업데이트는 Telemetry를 보내는 모든 Host와 Pod에 영향을 줍니다. Library Version을 올리는 일이 아니라 Database 변경에 가깝게 다루십시오.
+
+1. **Breaking Change 항목을 읽습니다.** Alloy는 문서화된 Release Cadence를 따르며, Breaking Change가 있으면 Version별로 명시됩니다.
+2. **Configuration을 Offline으로 검증합니다.** Alloy는 실행하지 않고도 설정을 확인할 수 있습니다.
+
+   ```bash
+   alloy fmt --write config.alloy
+   alloy validate config.alloy   # 사용 중인 Version의 문서에 있는 Subcommand를 사용
+   ```
+
+   해당 Version에 validate Command가 없다면, 새 설정으로 Canary Instance를 띄우고 Log를 확인합니다.
+3. **한 Tier에서 먼저 Canary를 진행합니다.** 하나의 Node Pool 또는 하나의 환경을 먼저 업데이트하고, Scrape Sample 수와 remote-write Error Rate를 하루 정도 비교합니다.
+4. **Cardinality 변화를 확인합니다.** 더 새로운 OpenTelemetry Collector가 Base가 되면 Attribute의 기본 처리가 바뀔 수 있습니다. 업데이트 전후의 Active Series 수를 비교하고, 급증했다면 이전에 흐르지 않던 Label이 흐르기 시작했다는 뜻입니다.
+5. **Rollback은 단순하게 유지합니다.** Image Tag를 고정하여, 되돌리는 작업이 한 줄 변경으로 끝나도록 합니다.
+
+## Preview Component를 Production에서 쓰려면
+
+Public Preview Component에서 중요한 질문은 "좋은가"가 아니라 "바뀌면 어떻게 되는가"입니다. 저희 규칙은 실패해도 영향이 외관상의 문제(Label 누락)에 그치는 곳에서 사용하고, 구조적 문제(Data 유실)가 되는 곳에서는 사용하지 않는 것입니다. Enrich는 이 조건에 맞습니다. 조회에 실패해도 Series 자체는 사라지지 않고 Label만 빠지는 동작이 일반적이기 때문입니다. 다만 사용 중인 Version에서 동작을 확인하고, 중요하게 보는 Metric에는 Alert를 걸어 두십시오.
+
+Alert Routing이 의존하는 핵심 Label은 GA가 되기 전까지 Preview Component로 옮기지 말고, 일반 Relabel Rule에 남겨 두십시오.
+
+## webhani의 권장 사항
+
+이미 Alloy를 사용 중이라면 이번 달 안에 Staging을 거쳐 업데이트하고, 담당 Team Label이 없어서 불편한 Log 또는 Metric Stream 하나에서 Enrich를 시험해 보십시오. Promtail이나 Grafana Agent를 별도로 운영 중이라면 1.22만을 이유로 Migration할 필요는 없지만, Release가 거듭될수록 하나의 Collector로 통합할 근거는 강해지고 있습니다.
+
+이 교훈은 어떤 Collector에도 적용됩니다. Metadata 결정은 한 곳에 모으고, Configuration은 배포 전에 Test하며, Cardinality를 Release 기준으로 측정하십시오. Dashboard의 품질은 그 아래에 있는 Label의 품질로 결정됩니다.
