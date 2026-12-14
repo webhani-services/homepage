@@ -1,0 +1,121 @@
+---
+title: "Next.js Security Release 당일: 패치가 실제로 Production에 도달했는지 확인하기"
+description: "오늘 예정된 Next.js Security Release는 Merge하기는 쉽지만 반영 여부를 오판하기도 쉽습니다. lockfile, Container, CDN Cache 각 계층에서 사용자에게 제공되는 것이 수정된 버전임을 확인하는 짧은 Runbook을 정리합니다."
+date: "2026-12-15"
+status: "published"
+tags: ["Next.js", "Security", "CI/CD", "DevOps", "Dependency Management"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-security-release-day-verify-deployed-version-runbook-2026-12-15"
+---
+
+Next.js 팀은 오늘 2026년 12월 15일에 Security Release를 예고했으며, 패치는 16.5.x 계열로 제공됩니다. 준비 방법은 이번 달 앞선 글에서 다루었습니다. 이 글은 그 후반부, 즉 버전을 올린 뒤 수정이 실제로 동작하고 있다는 것을 무엇으로 알 수 있는지를 다룹니다.
+
+범위에 관한 안내입니다. 작성 시점에 확인한 것은 공식 공지의 일정과 16.5라는 대상까지이며, 최종 Advisory 본문은 읽지 못했습니다. 사전 공지에 따르면 high 등급의 문제 여러 건이 포함되고 상세 내용은 릴리스와 함께 공개됩니다. 여기서는 개별 취약점에 대해 어떤 주장도 하지 않습니다. 영향을 받는 Component와 버전은 Advisory에서 확인하고, 이 Runbook은 자사 환경을 점검하는 데 사용하십시오.
+
+## "PR을 Merge했다"만으로는 부족한 이유
+
+버전 업데이트가 사용자에게 도달하지 못하는 경로는 최소 5가지이며, 저희가 함께 일한 팀에서도 각각 발생한 적이 있습니다.
+
+1. **lockfile이 바뀌지 않았다.** `package.json`이 `^16.4.0` 같은 범위이고 lockfile이 오래된 상태면 CI는 이전 버전을 설치합니다.
+2. **Monorepo에 사본이 두 개 있다.** 한 앱은 16.5로 올라갔지만, 다른 workspace는 hoist된 의존성을 통해 이전 `next`를 해석합니다.
+3. **Container Image가 Cache되었다.** Layer Key가 바뀌지 않아 `node_modules`를 포함한 Docker Layer가 재사용됩니다.
+4. **Deploy가 끝나지 않았다.** Rollout이 중간에 멈춰 일부 Instance가 이전 Build를 제공합니다.
+5. **CDN이나 Cache가 이전 Response를 반환한다.** Response 처리나 Caching과 관련된 수정에서는, 오래된 Cache가 패치된 Server보다 오래 살아남을 수 있습니다.
+
+각 계층을 확인하는 Runbook은 20분 정도면 끝나며, 추측에 의존하지 않게 해 줍니다.
+
+## Step 1: 소스 Tree는 무엇을 해석하는가
+
+Root뿐 아니라 모든 앱과 workspace에서 실행합니다.
+
+```bash
+npm ls next --all
+# 또는: pnpm why next / yarn why next
+```
+
+모든 경로가 동일한 수정 버전을 보여야 합니다. 버전이 다른 줄이 두 개 나온다면 override나 workspace 단위의 버전 업이 필요한 별도 사본이 있다는 뜻입니다.
+
+override로 고정한다면 자기도 모르게 어긋나지 않도록 명시적으로 작성하십시오.
+
+```json
+{
+  "overrides": {
+    "next": "16.5.1"
+  }
+}
+```
+
+사용할 값은 Advisory가 수정 버전으로 지정한 것이며, 이 예시의 값이 아닙니다. 16.5.1이 최신 태그라고 2차 자료가 언급하는 것은 보았지만, 기준은 Advisory입니다.
+
+## Step 2: Build 산출물에는 무엇이 들어 있는가
+
+lockfile은 의도를 나타내고 Image는 현실을 나타냅니다. Build된 Container를 직접 확인합니다.
+
+```bash
+docker run --rm --entrypoint node your-image:tag \
+  -e "console.log(require('next/package.json').version)"
+```
+
+이를 CI의 Gate로 만드십시오. 설치된 `next`가 최소 버전보다 낮으면 Build를 실패시키는 작은 Script는 비용이 낮고, 다음 Security Release 때는 상수 한 줄만 바꾸면 됩니다.
+
+```ts
+// scripts/assert-next-version.mjs
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+
+const MIN = process.env.MIN_NEXT_VERSION;
+const installed = require("next/package.json").version;
+
+const parse = (v) => v.split(".").slice(0, 3).map(Number);
+const [have, need] = [parse(installed), parse(MIN)];
+const firstDiff = have.findIndex((n, i) => n !== need[i]);
+const tooOld = firstDiff !== -1 && have[firstDiff] < need[firstDiff];
+
+if (tooOld) {
+  console.error(`next ${installed} is below required ${MIN}`);
+  process.exit(1);
+}
+```
+
+major.minor.patch의 단순 비교입니다. 이미 semver Library에 의존하고 있다면 `semver.lt(installed, MIN)` 한 줄로 충분합니다.
+
+## Step 3: 실행 중인 Fleet은 무엇을 제공하는가
+
+Build가 통과했다고 Rollout이 완료되었다는 증거는 아닙니다. 이미 가지고 있는 Build 식별자를 외부에서 볼 수 있게 노출하십시오. Next.js는 Build ID를 기록하고, 많은 팀이 Build 시점에 commit SHA도 설정합니다. 그 SHA를 Response Header나 Health Endpoint로 노출하고 모든 Instance를 확인합니다.
+
+```bash
+for host in app-1 app-2 app-3; do
+  curl -s "https://$host.internal/healthz" | jq -r '.commit'
+done
+```
+
+Instance를 대신 관리해 주는 Platform에 Deploy한다면, 대신 Deployment 기록을 확인하고 Production alias가 새 Deployment를 가리키는지 확인합니다. 어느 쪽이든 질문은 같습니다. 버전 업을 포함한 commit이 Traffic을 처리하고 있는가입니다.
+
+## Step 4: Cache도 패치의 일부로 취급한다
+
+Advisory가 Response의 생성이나 Caching 방식과 관련된다면, Server가 수정되었더라도 앞단의 CDN이 이전에 생성된 Response를 보관하고 있을 수 있습니다. Deploy 후에 다음을 수행합니다.
+
+- 동적 Route와 Advisory가 언급하는 경로에 대해 CDN을 Purge합니다.
+- Next.js data cache에 공유 Cache를 사용한다면 비우는 것을 검토합니다. 이전 버전이 기록한 항목은 이전 동작에서 만들어졌을 수 있기 때문입니다.
+- Cache된 인증 의존 페이지를 세션 Cookie가 있을 때와 없을 때 각각 다시 확인합니다.
+
+Purge가 필요한지는 개별 문제에 따라 달라지므로 먼저 Advisory를 읽는 것입니다. Purge는 비용이 낮고, 반대로 판단이 틀렸을 때의 비용은 낮지 않습니다.
+
+## Step 5: 수행한 내용을 기록한다
+
+변경 전 버전, 변경 후 버전, Deploy 시각, 확인 결과 출력을 남겨 두십시오. 나중에 "그날의 노출 기간이 닫혀 있었는가"라는 질문을 받았을 때 필요한 것은 기억이 아니라 Timestamp입니다. 변경 이력에 한 줄이면 충분합니다.
+
+## 이전 minor 버전을 사용하는 팀에게
+
+공지에 따르면 패치는 16.5.x 계열로 제공됩니다. 따라서 16.3이나 16.4를 사용하는 팀에게는 Patch 업데이트가 아니라 minor 업그레이드입니다. Caching 동작, Middleware, Build 출력에 대한 통상적인 확인을 생략하지 마십시오. 오늘 이동할 수 없다면 그 사실을 명시하고, 이동할 날짜를 기록하고, 그 사이의 위험을 WAF 규칙이나 노출된 기능의 일시적 비활성화로 낮출 수 있는지 검토하십시오. 완화책이 있는지는 Advisory에 적힐 것입니다.
+
+## 정리
+
+- Root만이 아니라 모든 workspace에서 설치된 버전을 확인합니다.
+- Build된 Image 안의 버전을 확인하고, CI를 최소 버전으로 Gate합니다.
+- 실행 중인 모든 Instance가 버전 업을 포함한 commit을 제공하는지 확인합니다.
+- Advisory가 시사하는 경우, 패치 이전 Response를 보관하고 있을 수 있는 Cache를 Purge합니다.
+- Timestamp가 있는 짧은 기록을 남깁니다.
+
+출처: Next.js Blog의 2026년 12월 Security Release 공지, 그리고 자사의 Build 및 Deploy 출력.
