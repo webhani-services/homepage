@@ -1,0 +1,122 @@
+---
+title: "ty 1.0 Stable 출시: Rust 기반 Python Type Checker를 CI 깨뜨리지 않고 평가하는 방법"
+description: "Astral이 12월 1일 ty 1.0을 출시했고 Pyrefly도 올해 1.0에 도달했습니다. mypy나 Pyright와 병행 운영하며 전환 여부를 판단하는 실무 절차를 정리합니다."
+date: "2026-12-16"
+status: "published"
+tags: ["Python", "Testing", "CI/CD", "Developer Tooling", "Type Checking"]
+thumbnail: ""
+author: "webhani"
+slug: "ty-1-0-stable-python-type-checker-migration-pyrefly-2026-12-16"
+---
+
+Astral은 2026년 12월 1일 ty 1.0을 출시하면서 production 사용이 가능한 수준이라고 밝혔습니다. Meta의 Pyrefly 역시 올해 이미 1.0에 도달했습니다. 이제 Python에는 mypy, Pyright 외에 Rust 기반의 stable Type Checker가 두 개 더 있습니다. 대부분의 팀에게 중요한 질문은 "아직 실험적인가?"가 아니라 "갈아탈 만큼의 가치가 있는가?"입니다.
+
+이 글에서는 Benchmark 차트 대신, 우리 Repository의 데이터로 판단하는 절차를 소개합니다.
+
+## 발표 내용을 읽는 방법
+
+Astral의 발표에 따르면 ty는 테스트한 CLI Benchmark 프로젝트 대부분에서 Pyrefly와 Zuban보다 빠르고, Python typing conformance suite의 약 95% 파일을 통과합니다(mypy는 57%). 또한 OpenAI에서 기본 Type Checker로 쓰이고 있다고 합니다. 모두 벤더가 직접 고른 프로젝트에서 측정한 수치입니다. 성숙도를 보여 주는 신호는 되지만, 우리 코드에서의 동작을 보장하지는 않습니다.
+
+Conformance 수치도 마찬가지입니다. 이는 타입 명세를 얼마나 따르는지를 측정할 뿐, mypy의 동작을 기준으로 작성된 코드에 새 Checker가 얼마나 많은 지적을 내는지는 별개의 문제입니다. 전환 비용의 실체는 현재 Checker가 통과시키는 코드를 새 Checker가 얼마나 지적하는가, 그 차이입니다.
+
+## 교체하지 말고 병행 운영하기
+
+가장 위험이 낮은 방법은 새 Checker를 "실패해도 막지 않는 Job"으로 추가하는 것입니다. 기존 Gate는 그대로 두고 몇 주 동안 실제 데이터를 모읍니다.
+
+```yaml
+# .github/workflows/typecheck.yml
+name: typecheck
+on: [pull_request]
+
+jobs:
+  mypy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run mypy src
+
+  ty-trial:
+    runs-on: ubuntu-latest
+    continue-on-error: true   # 참고용으로만 실행
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uvx ty check src --output-format concise | tee ty-report.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ty-report
+          path: ty-report.txt
+```
+
+Version은 개발 의존성으로 반드시 고정하십시오. Type Checker가 자동으로 업데이트되면 코드 변경이 없어도 main Branch가 갑자기 빨갛게 바뀔 수 있습니다. Stable 릴리스도 예외가 아닙니다.
+
+## 건수가 아니라 내용을 분류하기
+
+첫 Report가 나와도 전체 건수를 비교하지 마십시오. Diagnostic을 다음과 같이 나눕니다.
+
+1. mypy가 놓친 **실제 Bug**. 전환의 근거가 됩니다.
+2. **추론 방식의 차이**. `isinstance` 이후의 Narrowing이나 빈 List 리터럴의 타입 등. 어느 쪽이 맞는지 케이스별로 판단합니다.
+3. **미지원 영역**. Library의 타입 정보나 의존 중인 Plugin을 이해하지 못하는 경우. 특히 mypy Plugin은 새 도구에 직접적인 대체재가 없으므로, Django나 SQLAlchemy를 쓰는 프로젝트라면 의존 여부를 먼저 확인해야 합니다.
+4. 서드파티 Stub이나 타입 없는 의존성에서 나오는 **Noise**.
+
+유의미한 것은 1번과 2번입니다. 3번이 많다면 이미 답이 나온 것입니다. 지금 도구를 유지하거나 다음 릴리스를 기다리는 편이 낫습니다.
+
+의견이 갈리는 예를 하나 들어 보겠습니다.
+
+```python
+from typing import TypedDict, NotRequired
+
+class Config(TypedDict):
+    host: str
+    port: NotRequired[int]
+
+def connect(cfg: Config) -> str:
+    # NotRequired 키를 확인 없이 접근하는 것은 실제 Bug
+    return f"{cfg['host']}:{cfg['port']}"
+```
+
+확인 없는 `cfg['port']` 접근을 어떤 설정에서 지적하는지는 도구마다 다릅니다. 이런 차이는 우리 Report에서 직접 확인하는 것이 가장 정확합니다.
+
+## Configuration
+
+ty는 `pyproject.toml`에서 설정을 읽습니다. 보수적인 mypy 설정과 비슷한 최소 구성은 다음과 같습니다.
+
+```toml
+[tool.ty.environment]
+python-version = "3.13"
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.rules]
+# 중요한 Rule은 엄격하게, 나머지는 느슨하게 시작
+possibly-unresolved-reference = "error"
+```
+
+Rule 이름은 젊은 도구일수록 릴리스 사이에 바뀌기 쉽습니다. 설치한 Version의 `ty check --help`와 문서로 확인하십시오.
+
+## Editor와 Language Server의 가치
+
+ty나 Pyrefly를 도입하는 이유가 CI만은 아닙니다. 둘 다 Language Server를 제공하며, 큰 Repository에서의 응답성은 mypy daemon과 체감상 차이가 큽니다. CI 대기 시간보다 Editor의 진단 대기가 더 불편하다면, Pipeline을 건드리기 전에 몇 대의 개발 머신에서 일주일 동안 Language Server만 써 보십시오. "Merge를 막는 Checker"와 "Editor를 지원하는 Checker"를 분리해서 생각할 수 있게 됩니다.
+
+## 전환이 적합한 경우
+
+- 타입 검사가 CI 시간에서 눈에 띄는 비중을 차지하고, 이를 측정해 두었다.
+- mypy Plugin에 의존하지 않는다.
+- Annotation이 충분해서 Diagnostic이 실제 코드에 관한 것이다.
+- 한 번의 정리 PR(`# ty: ignore[...]` 추가 또는 실제 Bug 수정)을 감당할 수 있다.
+
+## 기다리는 편이 나은 경우
+
+- Django, SQLAlchemy, Pydantic의 mypy Plugin을 많이 사용한다.
+- 타입 없는 Legacy 영역이 커서 추론 차이가 결과를 좌우한다.
+- 타입 검사 도입 자체를 아직 검토 중이다. 문서와 Ecosystem이 가장 탄탄한 도구로 시작하고 나중에 다시 평가하는 것이 현실적입니다.
+
+## webhani의 의견
+
+1.0 릴리스는 "전환의 이유"가 아니라 "시험 도입의 이유"로 받아들이는 것이 좋다고 생각합니다. 시험 Job을 추가하고, 2주 치 Report를 모아 분류한 뒤, 숫자로 결정하십시오. 새 Checker가 실제 Bug를 찾아내고 Plugin 의존도가 작다면 전환 비용은 낮고 Editor 경험만으로도 가치가 있습니다. 그렇지 않더라도 잃는 것은 없고, 다음 릴리스에서 무엇을 봐야 하는지가 분명해집니다.
+
+참고: Astral의 ty 1.0 발표(astral.sh/blog/ty), Pyrefly 1.0 게시글(pyrefly.org/blog/v1.0).

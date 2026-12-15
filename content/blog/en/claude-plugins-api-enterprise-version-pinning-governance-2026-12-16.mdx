@@ -1,0 +1,84 @@
+---
+title: "Claude Plugins API for Enterprise: Version Pinning and Rollout Control for Agent Plugins"
+description: "Anthropic's Plugins API lets Enterprise admins upload plugin versions, pin what members get, and control availability per group. What it does, what it can't undo, and how to treat plugins like deployable artifacts."
+date: "2026-12-16"
+status: "published"
+tags: ["AI", "Claude", "DevOps", "Security", "Governance"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-plugins-api-enterprise-version-pinning-governance-2026-12-16"
+---
+
+Plugins bundle skills, commands, and connectors that change what an AI assistant can do inside a company. Once a few teams share them, the questions look familiar from any other software: which version is everyone running, who approved it, and how do we roll it back? Anthropic's Plugins API, documented for Claude Enterprise organizations, addresses exactly those questions. This post summarizes what the documentation says and how we would use it.
+
+One framing note first. The API is accessed through the `beta` namespace of the SDK and requires a dated beta header, so treat it as beta and expect changes. It is limited to Claude Enterprise; Console organizations and organizations with HIPAA readiness enabled cannot use it.
+
+## What the API covers
+
+Based on the documentation, the API lets an organization admin:
+
+- Upload plugins and plugin versions. Versions are immutable; there is no in-place edit.
+- Choose which version members are served by setting `served_version_id` on a plugin.
+- Set availability per organization or per group (`installation_preference` of `required`, `auto_install`, `available`, or `not_available`).
+- Download plugin files for review.
+- Validate a Git repository or archive as a marketplace before connecting it.
+- List plugins, versions, installation settings, member shares, and marketplaces.
+
+Marketplaces themselves are created and connected in claude.ai rather than through the API, and plugins from Git-synced marketplaces cannot be uploaded to or deleted through it.
+
+## Authentication
+
+Requests use an Enterprise Admin API key created by the primary owner. Scopes are split: `read:plugins` for GET endpoints, `write:plugins` for POST and DELETE (it does not grant reads), and group lookups need `read:rbac_groups`. The audit scopes `read:org_audit` and `read:compliance_org_data` also grant read access.
+
+A read-only inventory call looks like this:
+
+```bash
+curl -s https://api.anthropic.com/v1/organizations/plugins \
+  -H "x-api-key: $ANTHROPIC_ADMIN_KEY" \
+  -H "anthropic-version: 2026-10-21" \
+  -H "anthropic-beta: ce-plugins-2026-09-01"
+```
+
+Header values come from the current documentation and will change as the API moves; check them before copying. Keep the admin key in a secrets manager and give automation the narrowest scope it needs. A job that only reports on plugins should hold `read:plugins`, not `write:plugins`.
+
+## Treat plugins like deployable artifacts
+
+The design maps cleanly onto practices you already use for packages and container images.
+
+**Immutable versions and an explicit served version.** Uploading creates a new version, and nothing changes for members until the served version is set. That separates "publish" from "release", the same split you get with a staging tag and a production tag.
+
+**Staged rollout through groups.** Because availability can be set per RBAC group, a new plugin can be `available` to a platform team first and widened later. A reasonable progression is: upload, review contents, expose to one pilot group, watch for a week, then raise the org-wide preference.
+
+**Content review before release.** The API can download version content. A short pre-release checklist is worth writing down:
+
+1. Does the plugin request connectors or tools broader than its stated purpose?
+2. Do any skills shell out, or embed URLs and credentials?
+3. Who owns it and who is the on-call contact when it misbehaves?
+
+The documentation also notes that content scanning can block a version from being served, which is a useful backstop but not a substitute for review.
+
+## What you cannot undo
+
+Two behaviors in the documentation deserve a pause before automating anything:
+
+- **Pins are one-way through the API.** Once you set `served_version_id`, the pin cannot be removed via the API. Decide pinning policy deliberately and avoid scripts that pin on every upload.
+- **There is no disable flag.** `not_available` hides a plugin reversibly. `DELETE` removes it permanently, and there is no per-version delete.
+
+For that reason we would separate duties. Let CI upload versions with `write:plugins`, but make the pin and the availability change a manual or approval-gated step. Prefer `not_available` over deletion for incident response, because it keeps the artifact for post-mortem review.
+
+## A minimal governance routine
+
+For a team of any size, the following is enough to begin with:
+
+1. A repository that holds the plugin source, reviewed through normal pull requests.
+2. A CI job that validates the archive and uploads a version on tagged releases.
+3. A weekly read-only report (plugins, served versions, availability per group) saved as an artifact, so drift is visible.
+4. A documented rollback: set availability to `not_available` for the affected group, then upload and serve a fixed version.
+
+None of this requires custom infrastructure. It is the same release discipline applied to a new kind of artifact.
+
+## Our view
+
+Plugins are code that runs with an assistant's permissions, and in many companies they will reach more people than an internal library does. The useful thing about this API is that it makes plugin distribution scriptable and auditable instead of a matter of people sharing files. The caveats are the beta status, the Enterprise restriction, and the one-way pin. Use it, but design the process around those limits, and verify header values and scopes against the current documentation before building on them.
+
+Source: Anthropic's Plugins API documentation (platform.claude.com, manage-claude/plugins-api).

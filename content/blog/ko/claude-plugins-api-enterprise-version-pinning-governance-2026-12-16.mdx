@@ -1,0 +1,84 @@
+---
+title: "Claude Plugins API(Enterprise): Agent Plugin의 Version 고정과 단계적 배포"
+description: "Anthropic의 Plugins API를 사용하면 Enterprise 관리자가 Plugin Version을 업로드하고, 구성원에게 제공할 Version을 고정하며, Group 단위로 사용 가능 여부를 제어할 수 있습니다. 가능한 일과 되돌릴 수 없는 일, 그리고 Plugin을 배포 Artifact로 다루는 방법을 정리합니다."
+date: "2026-12-16"
+status: "published"
+tags: ["AI", "Claude", "DevOps", "Security", "Governance"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-plugins-api-enterprise-version-pinning-governance-2026-12-16"
+---
+
+Plugin은 Skill, Command, Connector를 묶어 AI 어시스턴트의 기능을 확장하는 수단입니다. 여러 팀이 공유하기 시작하면 다른 소프트웨어와 똑같은 질문이 나옵니다. 누가 어떤 Version을 쓰고 있는지, 누가 승인했는지, 문제가 생기면 어떻게 되돌릴지입니다. Claude Enterprise용으로 공개된 Plugins API는 바로 이 부분을 다룹니다. 이 글에서는 문서 내용을 정리하고 실제 운영에서 어떻게 활용할지 살펴봅니다.
+
+먼저 전제 하나를 짚겠습니다. 이 API는 SDK의 `beta` Namespace를 통해 호출하며 날짜가 붙은 Beta Header가 필수입니다. 즉 Beta로 취급해야 하고 변경 가능성이 있습니다. 대상은 Claude Enterprise뿐이며, Console 조직이나 HIPAA readiness가 활성화된 조직은 사용할 수 없습니다.
+
+## API로 할 수 있는 일
+
+문서에 따르면 조직 관리자는 다음 작업을 수행할 수 있습니다.
+
+- Plugin과 Plugin Version 업로드. Version은 불변(immutable)이며 제자리 수정은 없습니다.
+- Plugin의 `served_version_id`를 설정해 구성원에게 제공할 Version 선택.
+- 조직 단위 또는 Group 단위의 사용 가능 여부 설정(`installation_preference` 값은 `required`, `auto_install`, `available`, `not_available`).
+- 검토용 Plugin 파일 다운로드.
+- Git Repository나 Archive를 Marketplace로 연결하기 전 검증.
+- Plugin, Version, 설치 설정, 구성원 공유, Marketplace 목록 조회.
+
+Marketplace의 생성과 연결은 API가 아니라 claude.ai에서 수행합니다. Git 동기화 방식 Marketplace의 Plugin은 이 API로 업로드하거나 삭제할 수 없습니다.
+
+## 인증
+
+요청에는 primary owner가 생성한 Enterprise Admin API Key를 사용합니다. Scope는 분리되어 있습니다. GET에는 `read:plugins`, POST와 DELETE에는 `write:plugins`(읽기 권한은 포함되지 않음)가 필요하고, Group ID 조회에는 `read:rbac_groups`가 필요합니다. 감사용 `read:org_audit`, `read:compliance_org_data`로도 읽기가 가능합니다.
+
+읽기 전용 Inventory 조회는 다음과 같습니다.
+
+```bash
+curl -s https://api.anthropic.com/v1/organizations/plugins \
+  -H "x-api-key: $ANTHROPIC_ADMIN_KEY" \
+  -H "anthropic-version: 2026-10-21" \
+  -H "anthropic-beta: ce-plugins-2026-09-01"
+```
+
+Header 값은 현재 문서를 기준으로 한 것이며 API가 발전하면 바뀝니다. 복사하기 전에 최신 문서를 확인하십시오. Admin Key는 Secrets Manager에 보관하고, 자동화에는 필요한 최소 Scope만 부여하십시오. Report만 만드는 Job이라면 `write:plugins`가 아니라 `read:plugins`면 충분합니다.
+
+## Plugin을 배포 Artifact로 다루기
+
+이 설계는 Package나 Container Image를 운영하는 방식과 잘 맞아떨어집니다.
+
+**불변 Version과 명시적인 제공 Version.** 업로드로 새 Version이 생겨도 제공 Version을 설정하기 전까지 구성원 쪽은 바뀌지 않습니다. "게시"와 "릴리스"가 분리되어 있어, staging Tag와 production Tag를 나누는 운영과 같습니다.
+
+**Group을 활용한 단계적 배포.** 사용 가능 여부를 RBAC Group 단위로 설정할 수 있으므로, 새 Plugin을 먼저 Platform 팀에만 `available`로 열고 나중에 범위를 넓힐 수 있습니다. 업로드, 내용 검토, Pilot Group 공개, 1주일 관찰, 조직 전체 확대의 순서가 현실적입니다.
+
+**릴리스 전 내용 검토.** API로 Version의 내용을 내려받을 수 있습니다. 릴리스 전 Checklist를 문서로 남겨 둘 만합니다.
+
+1. 목적에 비해 과도한 Connector나 Tool 권한을 요청하지 않는가.
+2. Skill이 Shell을 호출하거나 URL, 인증 정보를 포함하지 않는가.
+3. 담당자와 문제 발생 시 연락 창구는 누구인가.
+
+문서에는 Content Scan 결과에 따라 Version 제공이 차단될 수 있다고도 적혀 있습니다. 유용한 안전장치이지만 검토를 대신하지는 못합니다.
+
+## 되돌릴 수 없는 것
+
+자동화하기 전에 다음 두 가지는 반드시 짚고 넘어가야 합니다.
+
+- **Pin은 API로 해제할 수 없습니다.** `served_version_id`를 설정하면 API로는 그 고정을 풀 수 없습니다. 업로드할 때마다 Pin을 거는 Script는 피하고, 정책을 의식적으로 정하십시오.
+- **비활성화 Flag는 없습니다.** `not_available`은 가역적으로 숨기는 방법입니다. `DELETE`는 영구 삭제이며 Version 단위 삭제도 없습니다.
+
+따라서 역할을 나누는 것을 권장합니다. CI는 `write:plugins`로 Version 업로드까지만 맡기고, Pin과 사용 가능 여부 변경은 수동 또는 승인 절차로 처리합니다. 장애 대응에서는 사후 분석을 위해 Artifact를 남길 수 있도록 삭제 대신 `not_available`을 우선하십시오.
+
+## 최소한의 Governance 운영
+
+규모와 관계없이 다음 정도로 시작할 수 있습니다.
+
+1. Plugin 소스를 두는 Repository. 일반적인 Pull Request로 검토합니다.
+2. Tag가 붙은 릴리스에서 Archive를 검증하고 Version을 업로드하는 CI Job.
+3. 주간 읽기 전용 Report(Plugin, 제공 Version, Group별 사용 가능 여부)를 Artifact로 저장해 Drift를 눈에 보이게 만들기.
+4. Rollback 절차 문서화. 영향받는 Group을 `not_available`로 바꾸고, 수정된 Version을 업로드해 제공합니다.
+
+별도의 Infrastructure는 필요하지 않습니다. 새로운 종류의 Artifact에 기존과 같은 릴리스 규율을 적용하는 것뿐입니다.
+
+## webhani의 의견
+
+Plugin은 어시스턴트의 권한으로 실행되는 코드이며, 회사에 따라서는 사내 Library보다 더 많은 사람에게 도달합니다. 이 API의 가치는 Plugin 배포를 "파일 주고받기"가 아니라 Script로 자동화할 수 있고 감사 가능한 절차로 바꿔 준다는 데 있습니다. 주의할 점은 Beta라는 점, Enterprise 전용이라는 점, 그리고 Pin이 단방향이라는 점입니다. 이러한 제약을 전제로 운영 절차를 설계하고, Header와 Scope는 구축 전에 최신 문서로 확인하십시오.
+
+출처: Anthropic의 Plugins API 문서(platform.claude.com, manage-claude/plugins-api).
