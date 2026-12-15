@@ -1,0 +1,122 @@
+---
+title: "ty 1.0 Is Stable: How to Evaluate a Rust-Based Python Type Checker Without Breaking CI"
+description: "Astral shipped ty 1.0 on December 1. Pyrefly reached 1.0 earlier this year. A practical plan for running a new type checker next to mypy or Pyright and deciding whether to switch."
+date: "2026-12-16"
+status: "published"
+tags: ["Python", "Testing", "CI/CD", "Developer Tooling", "Type Checking"]
+thumbnail: ""
+author: "webhani"
+slug: "ty-1-0-stable-python-type-checker-migration-pyrefly-2026-12-16"
+---
+
+Astral released ty 1.0 on December 1, 2026, and describes it as ready for production use. Meta's Pyrefly reached its own 1.0 earlier in the year. Python now has two stable, Rust-based type checkers alongside mypy and Pyright, and the question for most teams is no longer "is this experimental?" but "is switching worth the churn?"
+
+This post is a way to answer that question with data from your own repository instead of benchmark charts.
+
+## What the announcements claim
+
+According to Astral's announcement, ty is faster than Pyrefly and Zuban on most of the CLI benchmark projects they tested, and passes roughly 95% of the files in Python's typing conformance suite, compared with 57% for mypy. Astral also says ty is the default checker at OpenAI. These are the vendor's numbers, measured on the vendor's chosen projects. They are useful as a signal that the tool is mature, but they say little about how it behaves on your codebase.
+
+Conformance percentages deserve the same caution. A conformance suite tests whether a checker follows the typing specification. It does not tell you how many diagnostics a checker will report on code that was written against mypy's behavior, which differs from the specification in places. The practical cost of a migration is the delta between what your current checker accepts and what the new one flags.
+
+## Do not replace, run alongside
+
+The lowest-risk approach is to add the new checker as a non-blocking job first. Nothing about your current gate changes, and you collect real data for a couple of weeks.
+
+```yaml
+# .github/workflows/typecheck.yml
+name: typecheck
+on: [pull_request]
+
+jobs:
+  mypy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run mypy src
+
+  ty-trial:
+    runs-on: ubuntu-latest
+    continue-on-error: true   # informational only
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uvx ty check src --output-format concise | tee ty-report.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ty-report
+          path: ty-report.txt
+```
+
+Pin the tool version in whatever mechanism you use for dev dependencies. A type checker that updates itself can turn a green main branch red without any change in your code, and that is true of the stable releases too.
+
+## Triage the diagnostics, don't count them
+
+When the first report arrives, resist the temptation to compare totals. Group the diagnostics instead:
+
+1. **Real bugs** that mypy missed. These are the argument for switching.
+2. **Disagreements about inference**, such as narrowing after `isinstance` or how an empty list literal is typed. Decide per case who is right.
+3. **Missing support**, where a library's types or a plugin you rely on are not understood. mypy plugins in particular have no direct equivalent in the newer tools, so check whether you depend on one (Django and SQLAlchemy projects often do).
+4. **Noise** from third-party stubs and untyped dependencies.
+
+Categories 1 and 2 are the useful ones. If category 3 is large, you have your answer: stay where you are, or wait.
+
+A small example of the kind of disagreement you will see:
+
+```python
+from typing import TypedDict, NotRequired
+
+class Config(TypedDict):
+    host: str
+    port: NotRequired[int]
+
+def connect(cfg: Config) -> str:
+    # Accessing a NotRequired key without checking is a real bug
+    return f"{cfg['host']}:{cfg['port']}"
+```
+
+Checkers differ in how strictly they report the unguarded `cfg['port']` access depending on configuration. Whether a given tool flags it by default is exactly the sort of detail you want to see in your own report.
+
+## Configuration
+
+ty reads settings from `pyproject.toml`. A minimal setup that mirrors a conservative mypy configuration looks like this:
+
+```toml
+[tool.ty.environment]
+python-version = "3.13"
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.rules]
+# Start strict on the rules you care about, relax the rest
+possibly-unresolved-reference = "error"
+```
+
+Check the rule names against the version you installed with `ty check --help` and the documentation, because rule identifiers are the part of a young tool most likely to be renamed between releases.
+
+## Editor and language server value
+
+One reason to adopt ty or Pyrefly has little to do with CI: both ship language servers, and the responsiveness on large repositories is noticeably different from running mypy's daemon. If your team spends more time waiting on editor diagnostics than on CI, run the language server for a week on a few developer machines before touching the pipeline. This also separates two questions that often get conflated: "which checker gates merges" and "which checker powers the editor."
+
+## When switching makes sense
+
+- Your type check step is a meaningful part of CI time, and you have measured it.
+- You do not rely on mypy plugins.
+- The codebase is annotated reasonably well, so diagnostics are about real code, not missing annotations.
+- You can afford a one-time cleanup PR that adds `# ty: ignore[...]` comments or fixes real issues.
+
+## When to wait
+
+- Heavy use of Django, SQLAlchemy, or Pydantic mypy plugins.
+- A large untyped legacy area where the checker's inference decisions will dominate the output.
+- A team that is still deciding whether to adopt type checking at all. Pick the tool with the best documentation and ecosystem for onboarding, and revisit later.
+
+## Our recommendation
+
+Treat the 1.0 releases as a reason to run a trial, not as a reason to migrate. Add the trial job, collect two weeks of reports, classify the diagnostics, and decide with numbers. If the new checker finds real bugs and your plugin footprint is small, the switch is cheap and the editor experience alone may justify it. If not, you have lost nothing and you know exactly what to watch for in the next release.
+
+Sources: Astral's ty 1.0 announcement (astral.sh/blog/ty) and Pyrefly's 1.0 post (pyrefly.org/blog/v1.0).

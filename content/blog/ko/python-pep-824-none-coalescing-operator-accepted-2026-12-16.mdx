@@ -1,0 +1,100 @@
+---
+title: "Python의 None 병합 연산자: PEP 824가 바꾸는 것과 지금 할 수 있는 코드 점검"
+description: "Steering Council이 ?? 연산자를 추가하는 PEP 824를 승인했습니다(??= 형식은 제외). 어디에 유용한지, `or` 기본값이 왜 조용히 틀려 왔는지, 문법이 도입되기 전에 코드베이스를 준비하는 방법을 설명합니다."
+date: "2026-12-16"
+status: "published"
+tags: ["Python", "Language Design", "Code Quality", "Testing", "Refactoring"]
+thumbnail: ""
+author: "webhani"
+slug: "python-pep-824-none-coalescing-operator-accepted-2026-12-16"
+---
+
+Python에서는 오래전부터 None을 고려한 연산자가 논의되어 왔습니다. PEP 505는 보류(Deferred) 상태로 남았고, 후속 제안인 PEP 824가 Steering Council의 승인을 받았습니다. Council의 결정에 따르면 승인 조건은 대입 형식인 `??=`를 빼는 것이며, `??` 연산자만 남습니다. 한편 None 인지 접근 연산자를 다루는 PEP 823이 관련 제안으로 별도로 있고, 독립적으로 채택될 수 있습니다. Real Python의 12월 정리에서는 대상 Version을 Python 3.16으로 보도했지만, 1차 논의 자료에서는 대상 릴리스를 확인하지 못했습니다. Version을 전제로 계획을 세우기 전에 PEP의 Status를 확인하십시오.
+
+아직 사용할 수 있는 기능은 아닙니다. 그래도 지금 다루는 이유는, 이 연산자가 막으려는 Bug가 이미 많은 Python 코드베이스에 존재하기 때문입니다.
+
+## 해결하려는 문제
+
+"값이 없으면 기본값을 쓴다"를 구현하는 흔한 방법은 `or`입니다.
+
+```python
+def render_page(title: str | None, retries: int | None) -> dict:
+    return {
+        "title": title or "Untitled",
+        "retries": retries or 3,
+    }
+```
+
+얼핏 문제없어 보이지만 `retries`에서는 틀립니다. `or`는 falsy한 모든 값에서 대체값으로 넘어가므로, `retries=0`이 조용히 `3`이 됩니다. 재시도 0회를 명시한 호출자에게 3회가 적용됩니다. `""`, `[]`, `0.0`, `False`도 마찬가지입니다. "falsy"와 "값 없음"이 우연히 일치할 때만 올바른 코드입니다.
+
+명시적인 방식은 장황해서 생략되기 쉽습니다.
+
+```python
+retries_value = 3 if retries is None else retries
+```
+
+제안된 `??`는 왼쪽 피연산자가 `None`이 아니면 그 값을, `None`이면 오른쪽 값을 반환합니다. 예상되는 사용 방식은 다음과 같습니다.
+
+```python
+"retries": retries ?? 3,
+```
+
+설정값이나 API Payload에서는 0, 빈 문자열, `False`가 정당한 값일 수 있으므로 이 구분이 중요합니다. 다른 언어의 유사한 연산자처럼 오른쪽은 필요할 때만 평가될 것으로 예상되지만, 정확한 의미는 최종 PEP 본문에서 확인하십시오.
+
+## `??=`가 빠진 이유
+
+Council은 대입 형식과, 대응하는 `or=` 형태의 연산자가 없다는 점을 우려한 것으로 전해지며, `??=` 없이 PEP를 승인했습니다. 실무적으로는 "None이면 기본값을 설정한다"는 기존 방식이 그대로 유지된다는 뜻입니다.
+
+```python
+if options.get("timeout") is None:
+    options["timeout"] = 30
+```
+
+또는 `dict.setdefault`를 쓸 수 있지만, `setdefault`는 Key의 부재만 확인하고 이미 저장된 `None`은 덮어쓰지 않는다는 점에 유의해야 합니다.
+
+## 지금 코드베이스를 점검하기
+
+새 문법이 없어도 이 논의에서 얻을 것은 있습니다. falsy한 값이 정당할 수 있는 인자에 대한 `or` 기본값을 찾아보면 현재 존재하는 Bug를 발견할 수 있습니다.
+
+```bash
+# 후보: 대입이나 return에서 "x or <리터럴>"
+grep -rnE "(=|return) .*\b\w+ or (\"|'|\[|\{|[0-9])" src/ | head -50
+```
+
+Heuristic이므로 오탐은 있지만 분류는 금방 끝납니다. 각 결과에 대해 왼쪽 값이 정당하게 `0`, `""`, `[]`, `False`가 될 수 있는지 확인하고, 그렇다면 명시적인 `is None` 검사로 고칩니다.
+
+동시에 Regression Test도 추가하십시오. falsy한 값을 넘기는 Test가 없으면 이 Bug는 드러나지 않습니다.
+
+```python
+import pytest
+
+@pytest.mark.parametrize("retries,expected", [(None, 3), (0, 0), (5, 5)])
+def test_retries_default(retries, expected):
+    assert render_page("t", retries)["retries"] == expected
+```
+
+`0` 케이스가 원래 Bug를 잡아낼 수 있는 Test입니다.
+
+## 도구 쪽 대응
+
+새 문법은 Pipeline의 모든 도구가 이해해야 합니다. Formatter, Linter, Type Checker, Syntax Highlighter, 그리고 `ast`로 Python을 파싱하는 코드 등입니다. 릴리스가 나오면 도구 Version을 고정해 둔 팀은 함께 올려야 합니다. 실무 포인트는 두 가지입니다.
+
+- 이전 Python Version을 지원하는 Library에서는 이 연산자를 쓰지 마십시오. import 시점의 Syntax Error는 치명적이며, 새 연산자에는 `from __future__`로도 대응할 수 없습니다.
+- Type Checker는 `x ?? y`에서 왼쪽의 `None`을 결과 타입에서 제거하도록 Narrowing해야 합니다. 타입이 있는 코드에서 쓰기 전에 사용 중인 Checker가 지원하는지 확인하십시오.
+
+## 활용하고 싶은 곳
+
+- 설정 Layer 병합: `env_value ?? file_value ?? default`.
+- 0이나 빈 문자열이 의미를 가지는 JSON 선택 필드 파싱.
+- `None`이 "미지정"을 뜻하는 dataclass나 Pydantic의 기본값 처리.
+
+명시적인 검증을 대체하는 용도로는 쓰지 않겠습니다. 값이 없는 것이 오류라면 조용히 기본값으로 넘기지 말고 예외를 발생시켜야 합니다.
+
+## 정리
+
+1. 연산자는 승인되었지만 아직 릴리스되지 않았습니다. 지금은 이에 의존하는 코드를 작성하지 마십시오.
+2. 기존 `or` 기본값에 falsy 값 Bug가 없는지 지금 점검하십시오. 새 문법과 무관하게 효과가 있습니다.
+3. 기본값을 처리하는 함수에는 `0`, `""`, 빈 Collection을 넘기는 Parametrized Test를 추가하십시오.
+4. 릴리스된 뒤의 업그레이드는 Python Version 변경만이 아니라 Toolchain 변경으로 계획하십시오.
+
+출처: PEP 824에 대한 Python Steering Council의 결정(discuss.python.org), peps.python.org/pep-0824, Real Python의 2026년 12월 뉴스 정리.

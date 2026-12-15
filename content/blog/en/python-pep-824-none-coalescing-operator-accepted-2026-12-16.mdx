@@ -1,0 +1,100 @@
+---
+title: "Python's None-Coalescing Operator: What PEP 824 Changes and How to Prepare Your Code"
+description: "The Steering Council accepted PEP 824, adding a ?? operator, with the ??= form dropped. Where it helps, where `or` was quietly wrong all along, and how to prepare a codebase before the syntax ships."
+date: "2026-12-16"
+status: "published"
+tags: ["Python", "Language Design", "Code Quality", "Testing", "Refactoring"]
+thumbnail: ""
+author: "webhani"
+slug: "python-pep-824-none-coalescing-operator-accepted-2026-12-16"
+---
+
+Python has debated None-aware operators for years. PEP 505 was deferred, and a newer proposal, PEP 824, has now been accepted by the Steering Council. According to the council's decision, acceptance is conditional on dropping the `??=` assignment form, leaving the `??` operator. A companion proposal, PEP 823, covers None-aware access and can be adopted independently. Real Python's December roundup reports the target as Python 3.16, but we could not confirm the release target in the primary discussion, so check the PEP's status header before planning around a version.
+
+Nothing here can be used yet. The reason to write about it now is that most Python codebases already contain the bug this operator exists to prevent.
+
+## The problem it solves
+
+The usual workaround for "use a default when the value is missing" is `or`:
+
+```python
+def render_page(title: str | None, retries: int | None) -> dict:
+    return {
+        "title": title or "Untitled",
+        "retries": retries or 3,
+    }
+```
+
+This looks fine and is wrong for `retries`. `or` falls back on any falsy value, so `retries=0` silently becomes `3`. A caller who explicitly asked for zero retries gets three. The same applies to `""`, `[]`, `0.0`, and `False`. The code is correct only when "falsy" and "missing" happen to coincide.
+
+The explicit alternative is verbose enough that people skip it:
+
+```python
+retries_value = 3 if retries is None else retries
+```
+
+A `??` operator, as proposed, evaluates to the left operand unless it is `None`, in which case it evaluates to the right. The expected usage would be:
+
+```python
+"retries": retries ?? 3,
+```
+
+The distinction matters because zero, empty string, and `False` are legitimate values in configuration and API payloads. As with other languages that have this operator, the right-hand side is expected to be evaluated only when needed; confirm the exact semantics in the final PEP text.
+
+## Why `??=` was dropped
+
+The council reportedly raised concerns about the assignment form and about the lack of a matching `or=`-style operator, and accepted the PEP without `??=`. The practical consequence is that the common "set a default if None" idiom stays as it is today:
+
+```python
+if options.get("timeout") is None:
+    options["timeout"] = 30
+```
+
+or `dict.setdefault` where it applies, with the caveat that `setdefault` only checks for a missing key, not a stored `None`.
+
+## Audit your codebase now
+
+You do not need the new syntax to benefit from the discussion. A grep for `or` defaults on parameters whose type allows legitimate falsy values will find real bugs today.
+
+```bash
+# Candidates: "x or <literal>" in assignments and returns
+grep -rnE "(=|return) .*\b\w+ or (\"|'|\[|\{|[0-9])" src/ | head -50
+```
+
+This is a heuristic and will produce false positives, but triage is quick. For each hit, ask: can the left operand legitimately be `0`, `""`, `[]`, or `False`? If yes, fix it with an explicit `is None` check.
+
+Add a regression test at the same time. These bugs are invisible without a test that passes the falsy value:
+
+```python
+import pytest
+
+@pytest.mark.parametrize("retries,expected", [(None, 3), (0, 0), (5, 5)])
+def test_retries_default(retries, expected):
+    assert render_page("t", retries)["retries"] == expected
+```
+
+The parametrized case with `0` is the one that would have caught the original bug.
+
+## Tooling to expect
+
+New syntax means every tool in the pipeline must learn it: formatters, linters, type checkers, syntax highlighters, and any code that parses Python with `ast`. When the release arrives, teams that pin tool versions will need a coordinated bump. Two practical points:
+
+- Do not adopt the operator in a library that still supports older Python versions. A syntax error at import time is a hard failure, and no `from __future__` import can help with new operators.
+- Type checkers will need to narrow `x ?? y` correctly, so the left operand's `None` is removed from the result type. Check that your checker version supports it before relying on it in typed code.
+
+## Where we would use it
+
+- Merging configuration from layers: `env_value ?? file_value ?? default`.
+- Parsing optional fields from JSON where `0` and `""` are meaningful.
+- Dataclass and Pydantic default handling where `None` means "not provided".
+
+We would not use it to replace explicit validation. If a missing value is an error, raise; do not default silently.
+
+## Takeaways
+
+1. The operator is accepted but not shipped; do not write code that depends on it yet.
+2. Audit existing `or` defaults for falsy-value bugs now. That work pays off regardless of the new syntax.
+3. Add parametrized tests with `0`, `""`, and empty collections for any defaulting function.
+4. When it ships, plan the upgrade as a toolchain change, not only a Python version bump.
+
+Sources: the Python Steering Council's decision on PEP 824 (discuss.python.org), peps.python.org/pep-0824, and Real Python's December 2026 news roundup.

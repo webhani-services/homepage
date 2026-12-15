@@ -1,0 +1,122 @@
+---
+title: "ty 1.0 が安定版に: Rust 製 Python 型チェッカーを CI を壊さず評価する方法"
+description: "Astral が 12 月 1 日に ty 1.0 をリリースしました。Pyrefly も今年 1.0 に到達済みです。mypy や Pyright と並走させて、乗り換えるかどうかを判断する実践的な手順をまとめます。"
+date: "2026-12-16"
+status: "published"
+tags: ["Python", "Testing", "CI/CD", "Developer Tooling", "Type Checking"]
+thumbnail: ""
+author: "webhani"
+slug: "ty-1-0-stable-python-type-checker-migration-pyrefly-2026-12-16"
+---
+
+Astral は 2026 年 12 月 1 日に ty 1.0 をリリースし、本番利用できる品質になったと説明しています。Meta の Pyrefly も今年すでに 1.0 に到達しています。これで Python には、mypy・Pyright に加えて Rust 製の安定版型チェッカーが 2 つ揃いました。多くのチームにとっての問いは「実験的ではないか」ではなく、「乗り換える手間に見合うか」に変わっています。
+
+この記事では、ベンチマークのグラフではなく、自分たちのリポジトリのデータで判断するための進め方を紹介します。
+
+## 発表内容と読み方
+
+Astral の発表によると、ty はテスト対象とした CLI ベンチマークの多くのプロジェクトで Pyrefly や Zuban より高速で、Python の typing conformance suite のうち約 95% のファイルを通過します(mypy は 57%)。また OpenAI で標準の型チェッカーとして使われているとのことです。いずれもベンダー自身が選んだプロジェクトでの数字です。成熟度のシグナルにはなりますが、自社コードでの挙動を示すものではありません。
+
+conformance の数字にも注意が必要です。これは「型仕様にどれだけ従っているか」を測るもので、mypy の挙動を前提に書かれたコードにどれだけ指摘が出るかは別問題です。移行コストの正体は、現在のチェッカーが通しているコードを新しいチェッカーがどれだけ指摘するか、その差分です。
+
+## 置き換えず、並走させる
+
+最もリスクが低いのは、新しいチェッカーを「失敗しても落ちないジョブ」として追加することです。既存のゲートは変えず、数週間分の実データを集めます。
+
+```yaml
+# .github/workflows/typecheck.yml
+name: typecheck
+on: [pull_request]
+
+jobs:
+  mypy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run mypy src
+
+  ty-trial:
+    runs-on: ubuntu-latest
+    continue-on-error: true   # 参考情報として実行
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uvx ty check src --output-format concise | tee ty-report.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ty-report
+          path: ty-report.txt
+```
+
+バージョンは開発用依存として必ず固定してください。型チェッカーが勝手に更新されると、コードを変えていないのに main が赤くなることがあります。これは安定版でも同じです。
+
+## 件数ではなく中身を分類する
+
+最初のレポートが出ても、合計件数の比較はしないでください。診断を次のように分けます。
+
+1. mypy が見逃していた**本物のバグ**。乗り換えの根拠になります。
+2. **推論の違い**。`isinstance` 後の絞り込みや、空リストリテラルの型など。どちらが正しいかを個別に判断します。
+3. **未対応**。ライブラリの型情報や、依存している plugin が理解されないケース。特に mypy plugin には新しいツールに直接の代替がないため、Django や SQLAlchemy を使うプロジェクトでは依存の有無を確認してください。
+4. サードパーティ stub や型なし依存による**ノイズ**。
+
+有益なのは 1 と 2 です。3 が多いなら結論は出ています。今のまま使い続けるか、次のリリースを待つのが妥当です。
+
+意見が分かれる例を一つ挙げます。
+
+```python
+from typing import TypedDict, NotRequired
+
+class Config(TypedDict):
+    host: str
+    port: NotRequired[int]
+
+def connect(cfg: Config) -> str:
+    # NotRequired のキーを確認せずに参照するのは実際のバグ
+    return f"{cfg['host']}:{cfg['port']}"
+```
+
+確認なしの `cfg['port']` をどの設定で指摘するかはツールによって異なります。こうした違いは、自社のレポートで直接確かめるのが確実です。
+
+## 設定
+
+ty は `pyproject.toml` から設定を読み込みます。保守的な mypy 設定に近い最小構成は次のとおりです。
+
+```toml
+[tool.ty.environment]
+python-version = "3.13"
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.rules]
+# 重視するルールは厳しく、それ以外は緩めに始める
+possibly-unresolved-reference = "error"
+```
+
+ルール名は若いツールほどリリース間で変わりやすいため、導入したバージョンの `ty check --help` とドキュメントで確認してください。
+
+## エディタと language server の価値
+
+ty や Pyrefly を導入する理由は CI だけではありません。どちらも language server を提供しており、大きなリポジトリでの応答性は mypy の daemon と体感できるほど違います。CI の待ち時間よりエディタの診断待ちが気になっているなら、パイプラインに触れる前に、数人の開発マシンで 1 週間 language server だけ試してみてください。「マージをゲートするチェッカー」と「エディタを支えるチェッカー」を分けて考えられるようになります。
+
+## 乗り換えが向いているケース
+
+- 型チェックが CI 時間の目立つ割合を占めており、計測済みである。
+- mypy plugin に依存していない。
+- アノテーションが十分に整っており、診断が実コードに関するものになる。
+- 一度きりの整理 PR(`# ty: ignore[...]` の追加や実バグの修正)を許容できる。
+
+## 待った方がよいケース
+
+- Django・SQLAlchemy・Pydantic の mypy plugin を多用している。
+- 型のないレガシー領域が大きく、推論の差が出力を支配する。
+- そもそも型チェックを導入するかどうかを検討している段階。ドキュメントとエコシステムが最も充実したツールで始め、後から見直すほうが現実的です。
+
+## webhani の見解
+
+1.0 は「移行の理由」ではなく「試験導入の理由」と捉えるのがよいと考えています。試験ジョブを追加し、2 週間分のレポートを集めて分類し、数字で判断してください。新しいチェッカーが本物のバグを見つけ、plugin への依存も小さいなら、移行は安価で、エディタ体験だけでも価値があります。そうでなければ失うものはなく、次のリリースで何を見るべきかも明確になります。
+
+参考: Astral の ty 1.0 発表(astral.sh/blog/ty)、Pyrefly 1.0 の記事(pyrefly.org/blog/v1.0)。

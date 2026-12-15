@@ -1,0 +1,84 @@
+---
+title: "Claude Plugins API(Enterprise): エージェント用 Plugin のバージョン固定と段階展開"
+description: "Anthropic の Plugins API では、Enterprise 管理者が Plugin のバージョンをアップロードし、メンバーへの配信バージョンを固定し、グループ単位で利用可否を制御できます。できること、元に戻せないこと、Plugin をデプロイ対象の成果物として扱う方法を整理します。"
+date: "2026-12-16"
+status: "published"
+tags: ["AI", "Claude", "DevOps", "Security", "Governance"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-plugins-api-enterprise-version-pinning-governance-2026-12-16"
+---
+
+Plugin は、skill・command・connector をまとめて AI アシスタントの能力を拡張する仕組みです。複数のチームで共有し始めると、他のソフトウェアと同じ疑問が出てきます。誰がどのバージョンを使っているのか、誰が承認したのか、問題が起きたらどう戻すのか。Claude Enterprise 向けに公開されている Plugins API は、まさにこの部分を扱います。この記事ではドキュメントの内容を整理し、実運用での使い方を考えます。
+
+最初に前提を一つ。この API は SDK の `beta` 名前空間から呼び出し、日付付きの beta ヘッダーが必須です。つまりベータ扱いで、仕様変更はあり得ます。対象は Claude Enterprise のみで、Console 組織や HIPAA readiness が有効な組織では使えません。
+
+## API でできること
+
+ドキュメントによると、組織管理者は次の操作ができます。
+
+- Plugin とそのバージョンのアップロード。バージョンは不変で、その場での編集はありません。
+- Plugin の `served_version_id` を設定して、メンバーに配信するバージョンを選択。
+- 組織単位またはグループ単位での利用可否の設定(`installation_preference` は `required`、`auto_install`、`available`、`not_available`)。
+- レビュー用の Plugin ファイルのダウンロード。
+- Git リポジトリやアーカイブを Marketplace として接続する前の検証。
+- Plugin、バージョン、インストール設定、メンバーの共有、Marketplace の一覧取得。
+
+Marketplace の作成と接続は API ではなく claude.ai 上で行います。Git 同期型の Marketplace の Plugin は、この API からアップロードも削除もできません。
+
+## 認証
+
+リクエストには、primary owner が作成する Enterprise の Admin API キーを使います。スコープは分かれています。GET には `read:plugins`、POST と DELETE には `write:plugins`(読み取り権限は含まれません)、グループ ID の参照には `read:rbac_groups` が必要です。監査用の `read:org_audit` と `read:compliance_org_data` でも読み取りが可能です。
+
+読み取り専用の棚卸しは次のようになります。
+
+```bash
+curl -s https://api.anthropic.com/v1/organizations/plugins \
+  -H "x-api-key: $ANTHROPIC_ADMIN_KEY" \
+  -H "anthropic-version: 2026-10-21" \
+  -H "anthropic-beta: ce-plugins-2026-09-01"
+```
+
+ヘッダーの値は現時点のドキュメントに基づくもので、API の進化に伴って変わります。コピーする前に最新の記載を確認してください。Admin キーは secrets manager で管理し、自動化には必要最小限のスコープだけを与えます。レポートだけを出すジョブなら `write:plugins` ではなく `read:plugins` で十分です。
+
+## Plugin をデプロイ対象の成果物として扱う
+
+この設計は、パッケージやコンテナイメージの運用でおなじみの考え方とよく対応します。
+
+**不変バージョンと明示的な配信バージョン。** アップロードで新しいバージョンができても、配信バージョンを設定するまでメンバー側は変わりません。「公開」と「リリース」が分離されており、staging タグと production タグを分ける運用と同じです。
+
+**グループによる段階展開。** 利用可否は RBAC グループ単位で設定できるため、新しい Plugin をまずプラットフォームチームだけに `available` にし、後から範囲を広げられます。アップロード、内容レビュー、パイロットグループへの公開、1 週間の観察、組織全体への拡大、という流れが現実的です。
+
+**リリース前の内容レビュー。** API でバージョンの内容をダウンロードできます。リリース前のチェック項目は文書化しておく価値があります。
+
+1. 目的に対して過剰な connector やツール権限を要求していないか。
+2. skill がシェルを呼び出したり、URL や認証情報を埋め込んだりしていないか。
+3. 担当者と、問題発生時の連絡先は誰か。
+
+ドキュメントには、コンテンツスキャンによってバージョンの配信がブロックされる場合があるとも書かれています。有用な安全網ですが、レビューの代わりにはなりません。
+
+## 元に戻せないこと
+
+自動化する前に、次の 2 点には注意が必要です。
+
+- **ピン留めは API からは解除できません。** `served_version_id` を設定すると、API 経由でその固定を外すことはできません。アップロードのたびにピン留めするようなスクリプトは避け、方針を意識して決めてください。
+- **無効化フラグはありません。** `not_available` なら可逆的に非表示にできます。`DELETE` は恒久的な削除で、バージョン単位の削除もありません。
+
+このため、役割を分けるのがよいと考えます。CI には `write:plugins` でバージョンをアップロードさせ、ピン留めと利用可否の変更は手動または承認付きのステップにします。インシデント対応では、事後の調査に成果物を残せるよう、削除ではなく `not_available` を優先してください。
+
+## 最小限のガバナンス運用
+
+規模を問わず、まずは次の程度で始められます。
+
+1. Plugin のソースを置くリポジトリ。通常の pull request でレビューします。
+2. タグ付きリリースでアーカイブを検証し、バージョンをアップロードする CI ジョブ。
+3. 週次の読み取り専用レポート(Plugin、配信バージョン、グループ別の利用可否)を artifact として保存し、ドリフトを可視化。
+4. ロールバック手順の文書化。影響を受けるグループを `not_available` にし、修正版をアップロードして配信する。
+
+特別なインフラは不要です。新しい種類の成果物に、これまでと同じリリース規律を当てはめるだけです。
+
+## webhani の見解
+
+Plugin はアシスタントの権限で動くコードであり、社内ライブラリよりも多くの人に届く場合があります。この API の価値は、Plugin の配布を「ファイルの受け渡し」ではなく、スクリプト化できて監査可能なものにする点です。留意点はベータであること、Enterprise 限定であること、ピン留めが一方向であることです。これらの制約を前提に運用を設計し、ヘッダーやスコープは構築前に最新のドキュメントで確認してください。
+
+出典: Anthropic の Plugins API ドキュメント(platform.claude.com、manage-claude/plugins-api)。
