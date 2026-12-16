@@ -1,0 +1,93 @@
+---
+title: "Dispatch Is Retired: Treat Vendor Agent Features Like Dependencies With an Exit Plan"
+description: "Anthropic retired Dispatch in Claude Cowork on December 11 and moved the workflow to cloud-run Cowork. What the change affected, and a lightweight register for keeping agent workflows portable when a vendor feature goes away."
+date: "2026-12-17"
+status: "published"
+tags: ["Claude", "AI Agents", "Governance", "Vendor Risk", "Automation"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-dispatch-retired-cloud-cowork-agent-feature-exit-plan-2026-12-17"
+---
+
+On December 11 Anthropic marked Dispatch in Claude Cowork as retired for all users. According to the [Claude changelog](https://claude.com/changelog/dispatch-is-now-retired), Cowork itself continues and can now run in the cloud, so tasks can be started and checked from web, desktop or mobile without Dispatch. Secondary coverage reports that tasks scheduled through Dispatch on a person's own machine stopped running, and that Dispatch data can be saved from the desktop app for a limited time. Claude Code Remote Control is reported as unaffected.
+
+We could not open the changelog page directly while writing, so details such as exact export windows come from secondary reports and Anthropic's own wording should win. Some outlets also give different dates and one headline suggests Cowork is being folded into Claude more broadly, which the changelog does not say. Check the official page for your plan.
+
+This post is not about Dispatch specifically. It is about what the event shows: agent features are being introduced, renamed and retired on a timescale of months, and workflows built on them inherit that lifespan.
+
+## Why this is different from retiring an API
+
+When a REST endpoint is deprecated, you get a version, a sunset header and a migration guide. Agent products change shape faster and with less ceremony:
+
+- The **interface** is a chat or a desktop app, so there is nothing for your CI to fail on.
+- The **state** (conversation history, memory, scheduled tasks, files the agent produced) lives in the vendor's product, and often only the person who created it can export it.
+- The **logic** is a prompt written in a text box. It may exist nowhere else.
+
+A person who set up a useful recurring task a few months ago may be the only one who knows it exists. When the feature is retired, the failure is silent: the report simply does not arrive on Monday.
+
+## A small register is enough
+
+You do not need a governance platform. You need a file in a repository that answers four questions for each agent workflow in use, and someone who reads it quarterly.
+
+```yaml
+# agent-workflows.yml
+- name: weekly-dependency-digest
+  owner: yamada
+  vendor_feature: "Claude Cowork scheduled task"
+  runs_where: vendor-hosted        # vendor-hosted | our-infra
+  prompt_source: docs/prompts/dependency-digest.md   # lives in git
+  inputs: ["GitHub read access", "package.json of 4 repos"]
+  outputs: "Slack #eng-weekly, Mondays 09:00 JST"
+  data_held_by_vendor: "run history only"
+  fallback: "scripts/dependency-digest.ts via GitHub Actions schedule"
+  last_reviewed: 2026-12-17
+```
+
+The fields that matter most are `prompt_source` and `fallback`. If the prompt is in git, a retired feature costs you the scheduling, not the thinking. If a fallback exists, even a crude one, you have somewhere to go on the day it breaks.
+
+A simple check turns the register from documentation into a control:
+
+```ts
+// scripts/check-agent-register.ts
+import { readFileSync, existsSync } from "node:fs";
+import { parse } from "yaml";
+
+const entries = parse(readFileSync("agent-workflows.yml", "utf8")) as any[];
+const stale = Date.now() - 1000 * 60 * 60 * 24 * 120; // 120 days
+let failed = false;
+
+for (const e of entries) {
+  const problems: string[] = [];
+  if (!e.owner) problems.push("no owner");
+  if (!existsSync(e.prompt_source)) problems.push("prompt not in repo");
+  if (e.runs_where === "vendor-hosted" && !e.fallback) problems.push("no fallback");
+  if (new Date(e.last_reviewed).getTime() < stale) problems.push("review overdue");
+  if (problems.length) {
+    failed = true;
+    console.error(`${e.name}: ${problems.join(", ")}`);
+  }
+}
+process.exit(failed ? 1 : 0);
+```
+
+Run it in CI weekly. It will fail often at first, which is the point.
+
+## Where to run what
+
+The Dispatch change moved work from a person's machine to the vendor's cloud. Neither is automatically better. A rough rule we use with clients:
+
+- **Exploratory and personal** work (drafting, research, one-off analysis) is fine in vendor products. Losing it is an inconvenience.
+- **Recurring work other people depend on** (reports, triage, notifications) should have its definition in git and be able to run on infrastructure you control, even if day-to-day it runs on the vendor's.
+- **Work that touches production or customer data** needs an explicit decision about where credentials and data live, and a log you can read independent of the vendor.
+
+None of this prohibits using the convenient feature. It only requires that moving off it costs a day, not a scramble.
+
+## What to do this week
+
+1. Ask each team which scheduled or recurring agent tasks they have set up in vendor products. Expect surprises.
+2. Move the prompts for anything others rely on into the repository.
+3. Export anything held in a retiring feature while the export window is open, and note who has to do it, since it may be per-user.
+4. Start the register with the workflows you find, and add the CI check.
+5. Subscribe someone to each vendor's changelog. Retirements are announced; they just are not announced to you.
+
+Agent tooling will keep moving quickly, and that is fine. The cost of the churn depends mostly on whether your workflow definitions live in your repository or in someone's chat history.

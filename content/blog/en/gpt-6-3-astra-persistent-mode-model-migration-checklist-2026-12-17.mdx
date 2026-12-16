@@ -1,0 +1,91 @@
+---
+title: "GPT-6.3 Astra: A Migration Checklist Before You Change the Model ID"
+description: "OpenAI released GPT-6.3 Astra on December 11 with a drop-in model ID, native audio and video input, and a persistent mode for long-running work. How to evaluate it, gate it, and cap the cost of long jobs."
+date: "2026-12-17"
+status: "published"
+tags: ["OpenAI", "GPT-6.3 Astra", "LLM", "AI Agents", "Evaluation"]
+thumbnail: ""
+author: "webhani"
+slug: "gpt-6-3-astra-persistent-mode-model-migration-checklist-2026-12-17"
+---
+
+OpenAI released GPT-6.3 Astra on December 11, about a month after GPT-6.2 Astra drew mixed feedback. For API users the headline is small: the model ID is `gpt-6.3-astra`, and coverage describes no breaking API changes. The interesting parts are what a one-line swap can quietly change, and a new persistent mode that changes how long a single job can run.
+
+A caveat on sources. We could not open OpenAI's pages directly while writing this, so the figures below come from secondary reports ([VentureBeat](https://venturebeat.com/ai/openai-launches-gpt-6-3-astra-with-native-audio-video-perception-and-24-hour-persistent-mode), [The New Stack](https://thenewstack.io/openai-gpt-6-3-astra), [9to5Mac](https://9to5mac.com/2026/12/11/openai-gpt-6-3-astra-announcement/)) and may differ in detail from the [official announcement](https://openai.com/index/introducing-gpt-6-3-astra/). Check pricing and limits there before committing.
+
+## What reportedly changed
+
+- **Pricing:** reported as unchanged from 6.2, at $8 / $40 per million input / output tokens below 272K input tokens.
+- **Speed:** API serving speed reportedly up about 25% in standard and fast modes.
+- **Modalities:** the first Astra model to take audio and video input directly.
+- **Persistent mode:** available in Codex and the Responses API, letting the model keep working on a task far longer than ordinary reasoning settings allow.
+- **Safeguards:** tighter default restrictions on higher-risk cybersecurity requests.
+- **Not supported:** Pro mode and Ultrafast mode, according to the migration guide.
+
+## The model ID is not the migration
+
+Swapping the string is a one-minute change. Knowing whether it is safe takes an evaluation, because three things can move without any error being raised:
+
+1. **Output shape.** Structured outputs, tool-call argument formatting and refusal wording can drift between versions. Parsers that were tolerant by accident will start failing.
+2. **Refusals.** The tighter cyber restrictions matter if your product touches security work: vulnerability triage, log analysis, pentest reporting. Prompts that passed on 6.2 may now be declined or answered more cautiously.
+3. **Cost per task.** A flat per-token price does not mean a flat per-task price. If the new model reasons longer or calls more tools, your bill moves anyway.
+
+Make the model a deployment setting and run your own cases against both versions:
+
+```ts
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const MODEL = process.env.LLM_MODEL ?? "gpt-6.2-astra";
+
+export async function run(input: string) {
+  const started = Date.now();
+  const res = await client.responses.create({ model: MODEL, input });
+  return {
+    text: res.output_text,
+    ms: Date.now() - started,
+    tokens: res.usage?.total_tokens ?? 0,
+  };
+}
+```
+
+```ts
+// eval.ts: run the same golden set against two model IDs
+const cases = await loadGoldenCases(); // 50-200 real, anonymised tasks
+for (const model of ["gpt-6.2-astra", "gpt-6.3-astra"]) {
+  process.env.LLM_MODEL = model;
+  const results = await Promise.all(cases.map((c) => run(c.input)));
+  report(model, {
+    passRate: score(results, cases),
+    p95Ms: percentile(results.map((r) => r.ms), 95),
+    meanTokens: mean(results.map((r) => r.tokens)),
+  });
+}
+```
+
+The point is to compare pass rate, latency and tokens per task together. A model that passes two more cases but uses 40% more tokens is a decision, not an upgrade. Then roll out behind a flag to a small share of traffic first.
+
+## Persistent mode needs a budget, not just a switch
+
+Persistent mode is the part most likely to hurt if adopted casually. A model that can work independently for hours is useful for migrations, large refactors and research tasks. It also means a job can spend money while nobody is watching. The exact way to enable it is in OpenAI's documentation, so we will not guess at parameter names here. Whatever the mechanism, put these guards outside the model:
+
+- **A hard spend cap per job**, enforced by your code from the usage returned, not by the prompt.
+- **A wall-clock timeout** and a cancellation path an operator can trigger.
+- **Checkpoints.** Have the job write progress to durable storage so a cancelled or failed run can resume, rather than restart.
+- **Scoped credentials.** A long-running agent should hold the narrowest token that lets it finish. This is the same lesson as this week's supply chain incidents: the longer something runs unattended, the more a stolen or over-broad credential matters.
+- **A review gate** before anything irreversible: merging, deploying, deleting, sending.
+
+## Audio and video input
+
+Native audio and video is attractive for support-call summaries, meeting records and screen-recording bug reports. Before building on it, check what you are allowed to send. Recordings often contain customer voices, faces and screens. Confirm your data-processing terms and retention settings with OpenAI, and decide whether recordings need redaction first. Start with an internal use case where consent is straightforward.
+
+## What we would do
+
+1. Add the model ID as configuration if it is still hard-coded.
+2. Build or refresh a golden set of real tasks, including your riskiest prompts (security-adjacent, long-context, strict-format).
+3. Compare 6.2 and 6.3 on pass rate, latency and tokens per task.
+4. Roll out to a slice of traffic with a one-step rollback.
+5. Treat persistent mode as a separate project with its own budget, timeouts and review gates.
+
+Frontier model updates are arriving roughly monthly. The teams that benefit are the ones whose evaluation set makes each upgrade a routine afternoon, not a debate.

@@ -1,0 +1,93 @@
+---
+title: "Dispatch 종료: Vendor의 Agent 기능은 '출구 계획이 있는 의존성'으로 다루십시오"
+description: "Anthropic은 12월 11일 Claude Cowork의 Dispatch를 종료하고 Cloud에서 실행되는 Cowork로 일원화했습니다. 무엇이 영향을 받았는지, 그리고 Vendor 기능이 사라져도 Agent Workflow를 옮길 수 있도록 하는 가벼운 관리 표를 소개합니다."
+date: "2026-12-17"
+status: "published"
+tags: ["Claude", "AI Agents", "Governance", "Vendor Risk", "Automation"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-dispatch-retired-cloud-cowork-agent-feature-exit-plan-2026-12-17"
+---
+
+Anthropic은 12월 11일 Claude Cowork의 Dispatch를 모든 사용자에 대해 종료했습니다. [Claude changelog](https://claude.com/changelog/dispatch-is-now-retired)에 따르면 Cowork 자체는 계속 제공되며 이제 Cloud에서 실행할 수 있어, Dispatch 없이도 web, 데스크톱, 모바일에서 Task를 시작하고 확인할 수 있습니다. 2차 보도에 따르면 개인 PC에서 Dispatch로 예약해 둔 Task는 중단되었고, Dispatch 데이터는 한정된 기간 동안 데스크톱 앱에서 저장할 수 있습니다. Claude Code의 Remote Control은 영향을 받지 않는 것으로 알려져 있습니다.
+
+작성 시점에 changelog 페이지를 직접 열 수 없었기 때문에 Export 기간 같은 세부 사항은 2차 보도에 근거하며, Anthropic의 공식 표기가 우선합니다. 매체마다 날짜가 다르고, Cowork가 전반적으로 Claude에 통합되는 듯한 제목도 있으나 changelog에는 그런 내용이 없습니다. 사용 중인 Plan에 대해서는 공식 페이지를 확인하십시오.
+
+이 글은 Dispatch 자체에 대한 이야기가 아닙니다. 이번 일이 보여 주는 것은 Agent 기능이 몇 달 단위로 등장하고, 이름이 바뀌고, 종료된다는 점, 그리고 그 위에 만든 Workflow도 같은 수명을 물려받는다는 점입니다.
+
+## API 폐기와 성격이 다릅니다
+
+REST Endpoint가 Deprecated되면 Version, sunset Header, 마이그레이션 가이드가 제공됩니다. Agent 제품은 더 빠르고 더 간소한 절차로 모습이 바뀝니다.
+
+- **Interface**가 채팅이나 데스크톱 앱이라서 CI가 실패해서 알게 되는 일이 없습니다.
+- **상태**(대화 기록, Memory, 예약된 Task, Agent가 만든 파일)는 Vendor 제품 안에 있으며, 만든 본인만 Export할 수 있는 경우가 많습니다.
+- **Logic**은 텍스트 상자에 쓴 Prompt입니다. 다른 어디에도 없을 수 있습니다.
+
+몇 달 전에 유용한 정기 Task를 설정한 사람만 그 존재를 알고 있습니다. 기능이 종료되면 실패는 조용히 일어납니다. 월요일 Report가 그냥 오지 않을 뿐입니다.
+
+## 작은 관리 표로 충분합니다
+
+Governance Platform은 필요하지 않습니다. 사용 중인 Agent Workflow마다 네 가지 질문에 답하는 파일을 Repository에 두고, 분기마다 누군가 확인하면 됩니다.
+
+```yaml
+# agent-workflows.yml
+- name: weekly-dependency-digest
+  owner: yamada
+  vendor_feature: "Claude Cowork scheduled task"
+  runs_where: vendor-hosted        # vendor-hosted | our-infra
+  prompt_source: docs/prompts/dependency-digest.md   # git으로 관리
+  inputs: ["GitHub read access", "package.json of 4 repos"]
+  outputs: "Slack #eng-weekly, 월요일 09:00 JST"
+  data_held_by_vendor: "실행 이력만"
+  fallback: "scripts/dependency-digest.ts via GitHub Actions schedule"
+  last_reviewed: 2026-12-17
+```
+
+가장 중요한 필드는 `prompt_source`와 `fallback`입니다. Prompt가 git에 있으면 기능이 종료되어도 잃는 것은 Scheduling뿐이고 내용에 담긴 고민은 잃지 않습니다. 조잡하더라도 대체 수단이 있으면 고장 난 날 갈 곳이 있습니다.
+
+간단한 검사를 더하면 관리 표가 문서에서 통제 수단으로 바뀝니다.
+
+```ts
+// scripts/check-agent-register.ts
+import { readFileSync, existsSync } from "node:fs";
+import { parse } from "yaml";
+
+const entries = parse(readFileSync("agent-workflows.yml", "utf8")) as any[];
+const stale = Date.now() - 1000 * 60 * 60 * 24 * 120; // 120일
+let failed = false;
+
+for (const e of entries) {
+  const problems: string[] = [];
+  if (!e.owner) problems.push("no owner");
+  if (!existsSync(e.prompt_source)) problems.push("prompt not in repo");
+  if (e.runs_where === "vendor-hosted" && !e.fallback) problems.push("no fallback");
+  if (new Date(e.last_reviewed).getTime() < stale) problems.push("review overdue");
+  if (problems.length) {
+    failed = true;
+    console.error(`${e.name}: ${problems.join(", ")}`);
+  }
+}
+process.exit(failed ? 1 : 0);
+```
+
+이것을 주 단위로 CI에서 실행합니다. 처음에는 자주 실패할 텐데, 그것이 목적입니다.
+
+## 무엇을 어디서 실행할 것인가
+
+이번 Dispatch 변경은 개인 PC에서 Vendor의 Cloud로의 이동이었습니다. 어느 쪽이 자동으로 더 낫다고 할 수는 없습니다. 고객사와 함께 사용하는 대략적인 기준은 다음과 같습니다.
+
+- **탐색적·개인적 작업**(초안 작성, 조사, 일회성 분석)은 Vendor 제품에서 문제없습니다. 잃어도 불편한 정도입니다.
+- **다른 사람이 의존하는 정기 작업**(Report, Triage, 알림)은 평소에는 Vendor 위에서 돌리더라도, 정의를 git에 두고 직접 관리하는 Infrastructure에서도 실행할 수 있어야 합니다.
+- **운영 환경이나 고객 데이터를 다루는 작업**은 인증 정보와 데이터를 어디에 둘지 명시적으로 결정하고, Vendor와 무관하게 읽을 수 있는 Log를 확보해야 합니다.
+
+편리한 기능을 쓰지 말라는 뜻이 아닙니다. 그 기능에서 벗어나는 비용을 혼란이 아니라 하루치 작업으로 묶어 두기 위한 조건입니다.
+
+## 이번 주에 할 일
+
+1. 각 팀에 Vendor 제품 안에 설정해 둔 정기·예약형 Agent Task가 있는지 묻는다. 뜻밖의 것이 나옵니다.
+2. 다른 사람이 의존하는 것은 Prompt를 Repository로 옮긴다.
+3. 종료되는 기능 안의 데이터는 Export 기간 안에 저장한다. 사용자 단위일 수 있으므로 누가 수행할지도 정한다.
+4. 찾아낸 Workflow로 관리 표를 만들고 CI 검사를 추가한다.
+5. 각 Vendor의 changelog를 구독할 담당자를 정한다. 종료는 공지됩니다. 다만 여러분을 겨냥해 공지되지는 않습니다.
+
+Agent 도구는 앞으로도 빠르게 변할 것이고, 그 자체는 문제가 아닙니다. 변화의 부담은 Workflow 정의가 Repository에 있는지, 누군가의 채팅 기록 속에 있는지에 따라 대부분 결정됩니다.

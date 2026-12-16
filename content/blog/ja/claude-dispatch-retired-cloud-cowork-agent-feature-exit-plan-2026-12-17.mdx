@@ -1,0 +1,93 @@
+---
+title: "Dispatch終了:ベンダーのエージェント機能は「出口のある依存」として扱う"
+description: "Anthropicは12月11日、Claude CoworkのDispatchを終了し、クラウド実行のCoworkに一本化しました。何が影響を受けたのかと、ベンダー機能が消えてもエージェントのワークフローを持ち運べるようにする軽量な管理表の作り方を紹介します。"
+date: "2026-12-17"
+status: "published"
+tags: ["Claude", "AI Agents", "Governance", "Vendor Risk", "Automation"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-dispatch-retired-cloud-cowork-agent-feature-exit-plan-2026-12-17"
+---
+
+Anthropicは12月11日、Claude CoworkのDispatchをすべてのユーザーで終了としました。[Claudeのchangelog](https://claude.com/changelog/dispatch-is-now-retired)によると、Cowork自体は継続し、クラウドで実行できるようになったため、Dispatchなしでもweb、デスクトップ、モバイルからタスクの開始と確認ができます。二次情報では、個人のマシン上でDispatch経由でスケジュールされたタスクは停止したこと、Dispatchのデータは期間限定でデスクトップアプリから保存できることが伝えられています。Claude CodeのRemote Controlは影響を受けないとされています。
+
+執筆時点でchangelogのページを直接開けなかったため、エクスポート期間などの詳細は二次情報によるもので、Anthropic自身の記載が優先されます。媒体によって日付が異なる点や、Coworkが全体としてClaudeに統合されるかのような見出しもありますが、changelogにはそうした記載はありません。ご利用のプランについては公式ページを確認してください。
+
+この記事はDispatchそのものの話ではありません。この出来事が示すのは、エージェント機能が数か月単位で登場し、名前を変え、終了するということ、そしてその上に作ったワークフローも同じ寿命を引き継ぐということです。
+
+## APIの廃止とは性質が違う
+
+REST APIのエンドポイントが非推奨になる場合、バージョン、sunsetヘッダー、移行ガイドが用意されます。エージェント製品は、もっと速く、もっと簡素な手順で形が変わります。
+
+- **インターフェース**がチャットやデスクトップアプリなので、CIが失敗して気づく、ということがありません。
+- **状態**(会話履歴、メモリ、スケジュールされたタスク、エージェントが作ったファイル)はベンダー製品の中にあり、作成した本人しかエクスポートできないことも多いです。
+- **ロジック**はテキストボックスに書いたプロンプトです。他にはどこにも存在しないかもしれません。
+
+数か月前に便利な定期タスクを設定した人だけが、その存在を知っている。機能が終了すると、失敗は静かに起こります。月曜のレポートが単に届かなくなるのです。
+
+## 小さな管理表で十分
+
+ガバナンス基盤は要りません。利用中のエージェントワークフローごとに4つの問いに答えるファイルをリポジトリに置き、四半期に一度、誰かが見ることです。
+
+```yaml
+# agent-workflows.yml
+- name: weekly-dependency-digest
+  owner: yamada
+  vendor_feature: "Claude Cowork scheduled task"
+  runs_where: vendor-hosted        # vendor-hosted | our-infra
+  prompt_source: docs/prompts/dependency-digest.md   # gitで管理
+  inputs: ["GitHub read access", "package.json of 4 repos"]
+  outputs: "Slack #eng-weekly, 月曜09:00 JST"
+  data_held_by_vendor: "実行履歴のみ"
+  fallback: "scripts/dependency-digest.ts via GitHub Actions schedule"
+  last_reviewed: 2026-12-17
+```
+
+特に重要なのは`prompt_source`と`fallback`です。プロンプトがgitにあれば、機能が終了して失うのはスケジューリングだけで、中身の工夫は失いません。粗いものでも代替手段があれば、壊れた日に行き先があります。
+
+簡単なチェックを加えると、管理表はドキュメントから統制に変わります。
+
+```ts
+// scripts/check-agent-register.ts
+import { readFileSync, existsSync } from "node:fs";
+import { parse } from "yaml";
+
+const entries = parse(readFileSync("agent-workflows.yml", "utf8")) as any[];
+const stale = Date.now() - 1000 * 60 * 60 * 24 * 120; // 120日
+let failed = false;
+
+for (const e of entries) {
+  const problems: string[] = [];
+  if (!e.owner) problems.push("no owner");
+  if (!existsSync(e.prompt_source)) problems.push("prompt not in repo");
+  if (e.runs_where === "vendor-hosted" && !e.fallback) problems.push("no fallback");
+  if (new Date(e.last_reviewed).getTime() < stale) problems.push("review overdue");
+  if (problems.length) {
+    failed = true;
+    console.error(`${e.name}: ${problems.join(", ")}`);
+  }
+}
+process.exit(failed ? 1 : 0);
+```
+
+これを週次でCIに流します。最初はよく失敗しますが、それが目的です。
+
+## 何をどこで動かすか
+
+今回のDispatchの変更は、個人のマシンからベンダーのクラウドへの移行でした。どちらが自動的に優れているわけではありません。お客様との間で使っている目安は次のとおりです。
+
+- **探索的・個人的な作業**(下書き、調査、単発の分析)は、ベンダー製品で問題ありません。失っても不便で済みます。
+- **他の人が頼る定期作業**(レポート、トリアージ、通知)は、普段はベンダー上で動かしていても、定義をgitに置き、自社で管理するインフラ上でも動かせるようにします。
+- **本番や顧客データに触れる作業**は、認証情報とデータをどこに置くかを明示的に決め、ベンダーに依存せず読めるログを持ちます。
+
+便利な機能を使うことを禁じるものではありません。そこから離れるコストを、混乱ではなく1日分の作業に収めるための条件です。
+
+## 今週やること
+
+1. 各チームに、ベンダー製品内で設定した定期・スケジュール型のエージェントタスクを尋ねる。意外なものが出てきます。
+2. 他の人が頼っているものは、プロンプトをリポジトリに移す。
+3. 終了する機能内のデータは、エクスポート期間のうちに保存する。ユーザー単位の場合があるため、誰が実施するかも決める。
+4. 見つかったワークフローで管理表を作り、CIチェックを追加する。
+5. 各ベンダーのchangelogを誰かに購読させる。終了は告知されます。ただし、あなた宛てには告知されません。
+
+エージェント系ツールはこれからも速く動き続けますが、それ自体は問題ではありません。変化の負担は、ワークフローの定義がリポジトリにあるか、誰かのチャット履歴の中にあるかでほぼ決まります。
