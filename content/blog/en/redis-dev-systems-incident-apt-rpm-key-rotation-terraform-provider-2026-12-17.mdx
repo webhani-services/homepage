@@ -1,0 +1,86 @@
+---
+title: "Redis Development Systems Incident: Rotate the Package Key and Hold the Terraform Provider"
+description: "Redis disclosed that stolen GitHub tokens were used to run malicious workflows on its build systems. What the vendor has and has not verified, and what to change in package installs and Terraform pipelines this week."
+date: "2026-12-17"
+status: "published"
+tags: ["Redis", "Supply Chain Security", "GitHub Actions", "Terraform", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "redis-dev-systems-incident-apt-rpm-key-rotation-terraform-provider-2026-12-17"
+---
+
+On December 16 Redis published a statement about a security incident in its development systems. This follows the HashiCorp CI compromise we covered last week, and the pattern is similar: the attacker did not break Redis itself, they got into the machinery that builds and ships it. The post is still being updated, so treat the details below as a snapshot.
+
+## What Redis says happened
+
+According to [Redis's own incident post](https://redis.io/blog/security-incident-redis-development-systems-122026/):
+
+- An attacker used compromised GitHub tokens to add malicious workflows to public and internal repositories.
+- The attacker first reached a service that stores software test results, then used a compromised access key to read stored credentials.
+- The workflows ran on Redis build and test systems and exposed some credentials in job output or files.
+- Backup data (8.4 MB) was retrieved from 26 entry-level Redis Cloud databases bought through third-party services. Redis says no other tier was affected and the owners have been contacted.
+
+Mitigations so far: GitHub tokens revoked on December 14, Actions disabled across 208 repositories in the incident inventory, three GitHub App keys replaced, and the signing keys for the Redis Open Source APT and RPM repositories replaced and the metadata re-signed.
+
+What Redis explicitly has *not* finished: verifying Redis Cloud Terraform provider 2.21.0 (published December 14) against its source and build records, and the broader credential review. It reports no confirmed tampering of packages or container images in the logs reviewed so far, and says the official client libraries were not affected.
+
+## What this means for your pipelines
+
+The incident has two distinct downstream surfaces, and they need different responses.
+
+### 1. OS packages from packages.redis.io
+
+The signing key changed. If you install or update Redis from that repository, Redis asks you to remove the old key and configure the replacement before your next install or update. At the time of writing the detailed APT instructions were still "coming", so check the post before running anything.
+
+What you can do now without waiting is confirm your hosts verify signatures at all. A surprising number of Dockerfiles and Ansible roles do not:
+
+```bash
+# Find repositories that bypass signature checks
+grep -rE "trusted=yes|--allow-unauthenticated|--force-yes" \
+  Dockerfile* ansible/ infra/ .github/ 2>/dev/null
+
+# Find sources still relying on the legacy global keyring
+ls /etc/apt/trusted.gpg /etc/apt/trusted.gpg.d/ 2>/dev/null
+grep -r "packages.redis.io" /etc/apt/sources.list.d/
+```
+
+A source entry scoped with `signed-by=` to a dedicated keyring file is what you want. When Redis publishes the new key, replacing one keyring file is a small change. Replacing a key that was dumped into the global trust store is a larger one.
+
+### 2. The Redis Cloud Terraform provider
+
+GitHub audit records reportedly show the malicious workflow was not pushed to the provider repository, but verification of 2.21.0 is pending. Redis does not tell users to avoid it. That is a vendor judgment, and your threshold can be stricter. Our recommendation: do not let automation pick up an unverified release of a provider that holds credentials to your cloud account.
+
+```hcl
+terraform {
+  required_providers {
+    rediscloud = {
+      source  = "RedisLabs/rediscloud"
+      # Hold on the last version verified before the incident window
+      # until Redis finishes verifying 2.21.0.
+      version = ">= 2.0, != 2.21.0"
+    }
+  }
+}
+```
+
+Then make sure `.terraform.lock.hcl` is committed and that CI runs `terraform init -lockfile=readonly`, so a provider version cannot change silently in a pipeline run. If you use Renovate or Dependabot on Terraform providers, pause the update for this provider until Redis posts the result.
+
+## The part that applies even if you never touch Redis
+
+The attack path is the interesting bit: stolen token, malicious workflow file, credentials leaked through job output. That is the same class of weakness we keep seeing, and it is checkable in your own organisation today.
+
+- **Token scope.** Which of your GitHub tokens can create or modify workflow files? Fine-grained tokens without the `workflows` permission cannot add a malicious workflow, which turns a token leak into a smaller problem.
+- **Secrets in test infrastructure.** The first foothold was a test-results service holding credentials. CI side-services (test reporters, coverage uploaders, artifact stores) tend to get less scrutiny than the main pipeline, but they often hold keys that are just as powerful.
+- **Workflow change review.** Require review for anything under `.github/workflows/`, and consider a CODEOWNERS rule for that path. A new workflow arriving on a branch that nobody is watching is the exact shape of this attack.
+- **Log hygiene.** Credentials exposed in job output are only as safe as who can read the logs. For public repositories that is everyone.
+- **Kill switch.** Redis disabled Actions across 208 repositories within about a day. Do you know how to do that for your own organisation, and who is allowed to?
+
+## What we would do this week
+
+1. Check where Redis packages and the Redis Cloud provider are used across your repositories and images. Grep first, then decide.
+2. Hold the provider version and commit the lock file with a read-only `init` in CI.
+3. Wait for the published key instructions, then rotate the APT/RPM key in one change that is easy to roll out and verify.
+4. Audit workflow-write permissions on your GitHub tokens and Apps.
+5. Revisit this post after Redis updates its statement. The unknowns (Terraform provider verification, the credential review, a crates.io publishing token for a Redis-maintained crate) may resolve either way.
+
+Vendor incidents like this are rarely about one product. They are a prompt to check whether your own build system could be used the same way.

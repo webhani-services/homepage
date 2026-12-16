@@ -1,0 +1,91 @@
+---
+title: "GPT-6.3 Astra: Model ID를 바꾸기 전에 확인할 마이그레이션 체크리스트"
+description: "OpenAI가 12월 11일 GPT-6.3 Astra를 공개했습니다. 교체가 간단한 Model ID, 음성·영상 직접 입력, 장시간 작업용 persistent mode를 어떻게 평가하고, 장시간 Job의 비용 상한을 어떻게 둘지 정리합니다."
+date: "2026-12-17"
+status: "published"
+tags: ["OpenAI", "GPT-6.3 Astra", "LLM", "AI Agents", "Evaluation"]
+thumbnail: ""
+author: "webhani"
+slug: "gpt-6-3-astra-persistent-mode-model-migration-checklist-2026-12-17"
+---
+
+OpenAI는 12월 11일 GPT-6.3 Astra를 공개했습니다. GPT-6.2 Astra에 대한 평가가 엇갈린 지 약 한 달 만입니다. API 사용자에게 핵심은 작습니다. Model ID는 `gpt-6.3-astra`이고, 보도 내용상 호환성을 깨는 API 변경은 설명되지 않았습니다. 주목할 부분은 한 줄 교체가 조용히 바꿀 수 있는 것들, 그리고 단일 Job이 동작하는 시간을 바꾸는 persistent mode입니다.
+
+출처에 대한 참고 사항입니다. 작성 시점에 OpenAI 페이지를 직접 열 수 없었기 때문에 아래 수치는 2차 보도([VentureBeat](https://venturebeat.com/ai/openai-launches-gpt-6-3-astra-with-native-audio-video-perception-and-24-hour-persistent-mode), [The New Stack](https://thenewstack.io/openai-gpt-6-3-astra), [9to5Mac](https://9to5mac.com/2026/12/11/openai-gpt-6-3-astra-announcement/))에 기반하며, [공식 발표](https://openai.com/index/introducing-gpt-6-3-astra/)와 세부 사항이 다를 수 있습니다. 가격과 한도는 도입 전에 공식 문서에서 확인하십시오.
+
+## 보도된 변경 사항
+
+- **가격**: 6.2와 동일하며, 입력 272K Token 미만에서 입력/출력 100만 Token당 $8 / $40으로 보도되었습니다.
+- **속도**: 표준·fast 모드 모두에서 API 제공 속도가 약 25% 향상되었다고 합니다.
+- **Modality**: Astra 계열 최초로 음성과 영상을 직접 입력할 수 있습니다.
+- **Persistent mode**: Codex와 Responses API에서 사용할 수 있으며, 일반적인 Reasoning 설정보다 훨씬 오래 작업을 이어갈 수 있습니다.
+- **안전 장치**: 위험도가 높은 사이버 보안 요청에 대한 기본 제한이 강화되었습니다.
+- **미지원**: 마이그레이션 가이드에 따르면 Pro mode와 Ultrafast mode는 지원되지 않습니다.
+
+## Model ID 교체가 곧 마이그레이션은 아닙니다
+
+문자열 교체는 1분이면 끝납니다. 안전한지는 평가를 해 봐야 압니다. 오류 없이 조용히 바뀔 수 있는 것이 세 가지 있습니다.
+
+1. **출력 형태**: Structured Output, Tool Call 인자 형식, 거절 문구는 버전 사이에 달라질 수 있습니다. 우연히 관대했던 Parser가 실패하기 시작합니다.
+2. **거절 동작**: 사이버 관련 제한 강화는 취약점 Triage, Log 분석, 모의해킹 보고 등 보안 주변 기능을 가진 Product에 영향을 줍니다. 6.2에서 통과하던 Prompt가 거절되거나 더 조심스러운 답변으로 바뀔 수 있습니다.
+3. **Task당 비용**: Token 단가가 같아도 Task 단가가 같다는 보장은 없습니다. Reasoning이 길어지거나 Tool 호출이 늘면 청구액은 달라집니다.
+
+Model을 배포 설정으로 두고, 자사 Case를 두 버전에서 실행합니다.
+
+```ts
+import OpenAI from "openai";
+
+const client = new OpenAI();
+
+const MODEL = process.env.LLM_MODEL ?? "gpt-6.2-astra";
+
+export async function run(input: string) {
+  const started = Date.now();
+  const res = await client.responses.create({ model: MODEL, input });
+  return {
+    text: res.output_text,
+    ms: Date.now() - started,
+    tokens: res.usage?.total_tokens ?? 0,
+  };
+}
+```
+
+```ts
+// eval.ts: 동일한 Golden Set을 두 Model ID로 실행한다
+const cases = await loadGoldenCases(); // 실제 Task를 익명화한 50~200건
+for (const model of ["gpt-6.2-astra", "gpt-6.3-astra"]) {
+  process.env.LLM_MODEL = model;
+  const results = await Promise.all(cases.map((c) => run(c.input)));
+  report(model, {
+    passRate: score(results, cases),
+    p95Ms: percentile(results.map((r) => r.ms), 95),
+    meanTokens: mean(results.map((r) => r.tokens)),
+  });
+}
+```
+
+핵심은 통과율, Latency, Task당 Token 수를 함께 비교하는 것입니다. 두 건 더 통과해도 Token이 40% 늘었다면 그것은 업그레이드가 아니라 판단 사항입니다. 이후 Flag 뒤에서 소량의 Traffic부터 단계적으로 전환합니다.
+
+## Persistent mode에는 스위치가 아니라 예산이 필요합니다
+
+가볍게 도입하면 가장 아프게 돌아올 수 있는 것이 persistent mode입니다. 몇 시간씩 자율적으로 동작하는 Model은 마이그레이션, 대규모 Refactoring, 조사 작업에 유용합니다. 동시에 아무도 보지 않는 사이에 비용이 계속 나갈 수 있다는 뜻이기도 합니다. 활성화 방법은 OpenAI 문서에 있으므로 Parameter 이름은 여기서 추측하지 않겠습니다. 방식과 관계없이 다음 Guard는 Model 바깥에 두십시오.
+
+- **Job 단위 지출 상한**: Prompt가 아니라, 반환된 사용량을 보고 코드에서 강제합니다.
+- **실제 시간 기준 Timeout**과 운영자가 실행할 수 있는 취소 수단.
+- **Checkpoint**: 진행 상황을 영속 Storage에 기록해, 취소되거나 실패한 실행을 처음부터가 아니라 이어서 재개할 수 있게 합니다.
+- **최소 권한 인증 정보**: 장시간 동작하는 Agent에는 작업 완료에 필요한 가장 좁은 Token만 부여합니다. 이번 주 공급망 사고와 같은 교훈입니다. 무인으로 오래 돌수록 탈취되었거나 권한이 과한 인증 정보의 영향이 커집니다.
+- **되돌릴 수 없는 작업 전의 Review Gate**: Merge, Deploy, 삭제, 발송.
+
+## 음성·영상 입력
+
+음성·영상 직접 입력은 고객 상담 통화 요약, 회의록, 화면 녹화 기반 Bug 보고에 적합합니다. 구축 전에 보내도 되는 데이터인지 확인하십시오. 녹음·녹화에는 고객의 목소리, 얼굴, 화면이 포함되기 쉽습니다. OpenAI와의 데이터 처리 조건과 보관 설정을 확인하고, 사전 Masking이 필요한지 판단합니다. 동의를 받기 쉬운 사내 용도부터 시작하는 것이 안전합니다.
+
+## 저희의 진행 방식
+
+1. Model ID가 Hard-coding되어 있다면 설정값으로 바꾼다.
+2. 실제 Task의 Golden Set을 만들거나 갱신한다. 가장 위험한 Prompt(보안 주변, 긴 Context, 엄격한 형식)를 포함한다.
+3. 6.2와 6.3을 통과율, Latency, Task당 Token 수로 비교한다.
+4. 한 단계로 되돌릴 수 있는 형태로 일부 Traffic에 배포한다.
+5. Persistent mode는 별도의 예산, Timeout, Review Gate를 갖는 독립 Project로 다룬다.
+
+Frontier Model 업데이트는 이제 거의 매달 나옵니다. 혜택을 보는 팀은 평가 Set이 있어서 업그레이드가 논쟁이 아니라 정례적인 오후 작업이 된 팀입니다.
