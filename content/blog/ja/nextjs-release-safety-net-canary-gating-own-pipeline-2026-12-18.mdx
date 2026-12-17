@@ -1,0 +1,116 @@
+---
+title: "Next.js の Release Safety Net に学ぶリリースゲート設計: A/A' ノイズ計測・適応的しきい値・ドリフト検知"
+description: "Next.js チームが公開した、日次 canary ベンチマークで stable リリースを止める仕組み。注目すべきは規模ではなく統計の扱いです。A/A' 実行によるノイズ計測、シナリオ別のしきい値、週次ドリフトチェックを自社の CI/CD に取り入れる方法を整理します。"
+date: "2026-12-18"
+status: "published"
+tags: ["CI/CD", "Testing", "Next.js", "DevOps", "Performance"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-release-safety-net-canary-gating-own-pipeline-2026-12-18"
+---
+
+12月10日、Next.js チームがリリース品質に関するブログ記事を公開しました。中心にあるのが Release Safety Net と呼ばれる仕組みです。アプリケーションの fixture は 48 個、コード量は約 1,800 万行、毎日 isolated な sandbox で実行されるとのことで、規模は大きなものです。ただ、この規模をそのまま真似できるチームは多くありませんし、その必要もありません。参考にすべきは「やり方」で、CI の設定とスクリプト数百行で再現できます。
+
+## 記事が示す課題
+
+記事によると、Next.js 16.5 に至る前の 6 か月間でマージされた PR は 38% 増え、確認された regression の約 78% は、リリース後に人間が見つけていたそうです。この比率が重要です。regression の大半をユーザーが見つけているなら、そのパイプラインは「正しさ」はテストできていても、ナビゲーション遅延・バンドルサイズ・メモリといった「結果」を見ていないことになります。
+
+アプリケーション開発のチームでも状況は似ています。unit test も E2E も通り、デプロイも成功したのに、主要ルートが 15% 遅くなっていることに 3 週間後、お客様の指摘で気づく、というケースです。
+
+## 取り入れたい 3 つの考え方
+
+### 1. A/A' 実行でノイズを測る
+
+固定の過去平均と比較するベンチマークは、共有 CI 環境ではすぐに破綻します。runner の負荷が変わるだけで「regression」に見えてしまうためです。記事では、*直前のバージョン*を同じ環境で 2 回実行し（A と A'）、その差をそのシナリオのノイズ下限として使う方法が紹介されています。
+
+導入は簡単です。基準値を保存する代わりに、基準コミットを候補と一緒に実行します。
+
+```ts
+// scripts/bench-compare.ts
+import { runScenario } from "./harness";
+
+const median = (xs: number[]) =>
+  [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+
+async function sample(ref: string, scenario: string, n = 5) {
+  const runs: number[] = [];
+  for (let i = 0; i < n; i++) runs.push(await runScenario(ref, scenario));
+  return median(runs);
+}
+
+export async function compare(base: string, candidate: string, scenario: string) {
+  const a = await sample(base, scenario);
+  const aPrime = await sample(base, scenario); // 同じコード・同じ環境
+  const b = await sample(candidate, scenario);
+
+  const noise = Math.abs(a - aPrime) / a;       // 観測されたノイズ下限
+  const delta = (b - a) / a;                     // 候補と基準の差
+  const threshold = Math.max(0.025, noise * 3);  // 2.5% より厳しくはしない
+
+  return { scenario, delta, noise, regressed: delta > threshold };
+}
+```
+
+`Math.max(0.025, noise * 3)` は記事の内容ではなく、私たちが置いた一例です。ポイントは、しきい値がシナリオごとに適応することです。安定したシナリオには厳しいゲートを、揺れの大きいシナリオには緩めのゲートを設定でき、結果として flaky なゲートを避けられます。
+
+### 2. bisect の前に再実行する
+
+記事では、失敗したシナリオは bisect の前に再実行されると説明されています。1 回の失敗サンプルは「仮説」であって「発見」ではありません。自動で 1〜2 回再実行するだけで、誤検知の大半は消えます。flaky なゲートの本当のコストは、オンコール担当者がアラートを無視する習慣がついてしまうことです。
+
+### 3. ゆっくりしたドリフトは別枠で監視する
+
+バッファ付きの run 単位しきい値（記事では約 2.5%）には既知の弱点があります。1% の悪化が 10 回続いても、一度も閾値を超えないことです。Next.js チームは、最新の stable と最新の prerelease を直接比較する週次ベンチマークでこれを補っています。
+
+同じことは、昨日の `main` ではなく直近のリリースタグと `main` を比較する週次ジョブで実現できます。
+
+```yaml
+# .github/workflows/perf-drift.yml
+name: perf-drift
+on:
+  schedule:
+    - cron: "0 3 * * 1"   # 毎週月曜
+  workflow_dispatch:
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: npm ci
+      - name: Compare main to last release tag
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0)
+          npx tsx scripts/bench-compare.ts "$LAST_TAG" "origin/main"
+```
+
+## 何を測るか
+
+記事ではベンチマークを 4 つの成果領域に分けています。Web アプリケーションのチェックリストとしてそのまま使えます。
+
+- **信頼性**: ビルド失敗、ページ読み込み時の 5xx
+- **訪問者の体験**: ナビゲーション遅延、フォーム・Server Action の往復、レイアウトシフト
+- **開発速度**: dev server の起動、hot reload の遅延、production build 時間
+- **運用コスト**: CPU、メモリ、転送バイト数
+
+一般的なプロダクトチームの最小構成は、production build 時間、クライアント bundle サイズ（gzip）、そして利用が多いルートに対する Playwright のナビゲーション計測 1〜2 本です。bundle サイズは決定的な値なのでノイズ処理が不要で、最初の一歩に向いています。記事には、server bundle に混入した 17 KB の開発専用コードをこの方法で検知し、修正後は server bundle が以前より 16.1% 小さくなった例が載っています。
+
+## 誰に通知し、その後どうするか
+
+ゲートは、止めた後の担当と出口が決まっていて初めて役に立ちます。記事の bot は、原因となった PR まで bisect し、PR の作者とオンコール担当に通知します。チームはその後「forward で直す」か「機能のコストとして regression を明示的に受け入れる」かを選び、そのうえで release のブロックを外します。
+
+「明示的に受け入れる」経路が大切です。これがないと、チームはゲートを黙ってバイパスするか、信頼しなくなります。「bundle +1.1%、機能 X のため許容」のような短い記録が、ゲートの信頼性を保ちます。
+
+## 段階的な導入案
+
+1. まず決定的な指標（bundle サイズ、build 時間）を、ブロックしない PR コメントとして出す
+2. 時間系の指標を足す前に、A/A' によるノイズ計測を入れる
+3. 数週間分のデータが溜まり、ノイズ下限が分かってからブロック対象にする
+4. リリース履歴がある程度（数回分）溜まったら週次ドリフトジョブを追加する
+5. 各指標の担当者と、「受け入れる」場合の手順を文書化する
+
+## 注意点
+
+上記の数値は Next.js チームの記事によるもので、私たちが再現したものではありません。彼らの環境は isolated な sandbox でノイズがかなり抑えられています。共有 CI runner ではばらつきが大きくなるため、まず A/A' から始める価値があります。
+
+頻繁にリリースしているのに「正しさ」しかテストしていないなら、結果指標を 2〜3 個、適応的しきい値付きで追加することが、今期もっとも効果の高い CI/CD 改善になる可能性が高いです。弊社でもパイプライン設計をお手伝いしていますが、出発点はいつも同じです。ユーザーが気づく数値を 3 つ選び、リリースごとに測ることから始めます。

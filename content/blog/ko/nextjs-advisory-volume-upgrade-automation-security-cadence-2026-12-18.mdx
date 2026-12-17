@@ -1,0 +1,94 @@
+---
+title: "Next.js 보안 Advisory가 2년 만에 6건에서 51건 이상으로: Upgrade를 이벤트가 아닌 일상으로 만들기"
+description: "Next.js 팀은 공개된 보안 Advisory가 가파르게 늘었다고 보고하며 Upgrade 관련 도구(Dev 시점 안내, Agent 지원 Upgrade, 정기 CI Workflow)를 추가했습니다. 숫자의 의미와, 지루할 만큼 안정적인 Upgrade 운영 방식을 정리합니다."
+date: "2026-12-18"
+status: "published"
+tags: ["Security", "Next.js", "DevOps", "CI/CD", "Dependency Management"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-advisory-volume-upgrade-automation-security-cadence-2026-12-18"
+---
+
+Next.js 팀은 12월 10일 Release 품질 글에서 공개된 보안 Advisory 건수를 제시했습니다. 2024년 6건, 2025년 14건, 2026년은 현재까지 51건 이상입니다. 팀은 이 증가를 Framework 보안의 약화가 아니라 연구자와 자동화 도구의 감사·보고가 늘어난 결과로 설명합니다. 타당한 해석이라고 봅니다. 그래도 Application 팀에게 돌아오는 현실적인 결론은 같습니다. Patch Release가 잦아졌고, 매번을 특별한 Project로 다루는 팀은 뒤처집니다.
+
+## 건수가 바꾸는 것
+
+연 6건이라면 분기별 Upgrade도 나쁘지 않은 정책이었습니다. 51건이라면 그렇지 않습니다. Advisory마다 공개부터 Deploy까지 "공백 기간"이 생기고, 우리가 조절할 수 있는 것은 그 길이뿐입니다. 그 길이는 Upgrade가 얼마나 일상적인 작업이냐에 거의 좌우됩니다.
+
+Framework 쪽 대응은 자사 Process를 고민할 때 Template으로 읽을 만합니다. 글에 따르면 다음을 운영합니다.
+
+- Bug Bounty와 외부 감사
+- 접수된 보고를 Triage하는 내부 Bot
+- Merge 전 PR에 대한 보안 Review
+- 수정 사항을 월간 보안 Release 일정으로 묶는 운영
+
+마지막 항목이 하위 사용자에게 중요합니다. 예측 가능한 일정이 있으면 다음 묶음이 언제쯤 나올지 알 수 있고, 대응 여력을 확보할 수 있습니다. 실무에서는 공지된 보안 Release 날짜를 담당자가 지정된 정기 Calendar 일정으로 만들 것을 권합니다.
+
+## 글에서 소개한 도구
+
+Upgrade 관련 기능 세 가지가 언급되었습니다. 글의 설명에 따라 요약하지만, 사용 전에 최신 Next.js 문서에서 Flag를 확인하시기 바랍니다.
+
+1. **Dev·Build 시점의 Upgrade 안내.** 16.4부터 알려진 취약점이 설치된 Version에 영향을 주면 `next dev`와 `next build`가 Upgrade를 권합니다. `experimental.agentUpgrade`로 제어하며 기본값은 보안 관련만 안내합니다.
+2. **Agent 지원 Upgrade.** `npx next upgrade --agent=latest`는 Upgrade를 Coding Agent에게 넘겨 적용과 검증까지 수행하게 합니다.
+3. **정기 Upgrade Workflow.** `npx next upgrade --ci`(16.5)는 해당 Release가 나오면 Coding Agent가 PR을 여는 정기 실행 GitHub Actions Workflow를 설정합니다.
+
+또한 16.5에는 이미지 최적화의 실험적 Safe Mode(`experimental.imgOptSafeMode`)가 추가되었습니다. 넓은 범위의 이미지 Decoder를 Memory와 시간이 제한된 Sandbox 안에서 동작하는 Memory-safe Rust Library로 대체합니다. 이미지 처리는 Memory Safety 문제가 많았던 영역이므로, 사용자가 올린 이미지를 최적화하는 앱이라면 검토할 만한 Hardening입니다.
+
+## Upgrade의 안전성은 뒤에 있는 점검이 결정한다
+
+Upgrade PR을 자동으로 만드는 것은 쉬운 절반입니다. 어려운 절반은 사람이 모든 줄을 읽지 않고도 무언가 깨졌는지 알 수 있어야 한다는 점입니다. Agent가 PR을 열고 Diff가 작다는 이유로 Reviewer가 Merge하는 것은 안전 Process가 아닙니다.
+
+자동 Upgrade PR을 켜기 전에 다음을 갖췄는지 확인하십시오.
+
+- Unit Test만이 아니라 Production Build를 포함한 CI. Upgrade 실패는 Build 시점에만 드러나는 경우가 많습니다.
+- 매출에 직결되는 Flow(로그인, 결제, 문의 Form)에 대한 E2E Test 몇 개
+- Release 후 실제 Deploy된 Version을 확인하는 수단. PR이 Merge되었다고 수정이 운영에 반영된 것은 아닙니다.
+
+다음은 실제로 동작 중인 Version이 최소 Patch Version 이상인지 확인하기 위해 저희가 Deploy Workflow에 추가하는 작은 Step입니다.
+
+```yaml
+# .github/workflows/verify-deployed-version.yml
+name: verify-deployed-version
+on:
+  deployment_status:
+
+jobs:
+  verify:
+    if: github.event.deployment_status.state == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare installed and required Next.js versions
+        env:
+          MIN_VERSION: "16.5.2"   # 대응 중인 Advisory에 맞춰 설정
+        run: |
+          INSTALLED=$(node -p "require('./package-lock.json').packages['node_modules/next'].version")
+          echo "installed=$INSTALLED required>=$MIN_VERSION"
+          node -e "
+            const [a,b]=['$INSTALLED','$MIN_VERSION'].map(v=>v.split('.').map(Number));
+            const ok=a[0]>b[0]||(a[0]===b[0]&&(a[1]>b[1]||(a[1]===b[1]&&a[2]>=b[2])));
+            process.exit(ok?0:1)
+          "
+```
+
+Lockfile에서 확정된 Version을 확인하므로 `package.json`과 Lockfile이 어긋나는 흔한 실패를 잡아냅니다. 운영 Site에 직접 요청해 보는 것을 대체하지는 못하지만, 가볍고 Deploy마다 실행할 수 있습니다.
+
+## 잘 돌아가는 운영 주기
+
+저희가 유지보수하는 고객 Project에서는 다음과 같이 운영합니다.
+
+- **매주:** 정기 Job이 Framework 의존성의 Patch·Minor Upgrade PR을 엽니다. Merge 가능 여부는 CI가 판단합니다.
+- **Advisory 당일:** 지정된 담당자가 Advisory를 읽고 최소 Version을 정하며, Release 후 Deploy된 Version을 확인합니다.
+- **매월:** 자동 Merge된 것, 수작업이 필요했던 것, Test가 잡았어야 할 것을 잡았는지를 돌아봅니다.
+- **분기마다:** Major Version은 일상적인 Patch가 아니므로 계획된 Project로 다룹니다.
+
+일상적인 Patch와 계획된 Major를 분리하는 것이 전자를 "지루하게" 유지하는 열쇠입니다.
+
+## 정리
+
+- 2년 만에 Advisory가 약 10배가 되었으니 Patch 빈도는 다시 내려가지 않습니다. 전제로 두고 계획하십시오.
+- Framework의 Upgrade 도구는 도움이 되지만, Agent가 작성한 PR도 다른 PR과 똑같이 신뢰할 수 있는 자동 점검이 필요합니다.
+- Merge된 변경이 아니라 Deploy된 Version을 확인하십시오.
+- 월간 보안 Release를 담당자와 함께 Calendar에 넣으십시오.
+
+Advisory 건수와 기능 설명은 Next.js 팀 자신의 글에 근거하며 일부는 experimental입니다. 운영 환경에 도입하기 전에 최신 문서로 확인하시기 바랍니다.
