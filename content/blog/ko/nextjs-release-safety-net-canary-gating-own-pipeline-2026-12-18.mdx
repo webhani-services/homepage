@@ -1,0 +1,116 @@
+---
+title: "Next.js Release Safety Net에서 배우는 Release Gate 설계: A/A' Noise 측정, 적응형 Threshold, Drift 감지"
+description: "Next.js 팀이 공개한 일일 canary Benchmark 기반 stable Release 차단 방식입니다. 핵심은 규모가 아니라 통계 처리입니다. A/A' 실행으로 Noise를 측정하고, Scenario별 Threshold를 두고, 주간 Drift 점검을 추가하는 방법을 자사 CI/CD에 적용하는 관점에서 정리합니다."
+date: "2026-12-18"
+status: "published"
+tags: ["CI/CD", "Testing", "Next.js", "DevOps", "Performance"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-release-safety-net-canary-gating-own-pipeline-2026-12-18"
+---
+
+12월 10일 Next.js 팀이 Release 품질에 관한 글을 공개했습니다. 중심에는 Release Safety Net이라는 장치가 있습니다. Application fixture 48개, 코드 약 1,800만 줄, 격리된 Sandbox에서 매일 실행된다고 하니 규모는 상당합니다. 다만 이 규모를 그대로 따라 할 수 있는 팀은 많지 않고, 그럴 필요도 없습니다. 가져올 가치가 있는 것은 방법이며, CI 설정과 Script 수백 줄이면 구현할 수 있습니다.
+
+## 글이 짚은 문제
+
+글에 따르면 Next.js 16.5 이전 6개월 동안 Merge된 PR은 38% 늘었고, 확인된 Regression의 약 78%는 Release 이후 사람이 발견했습니다. 이 비율이 핵심 신호입니다. Regression 대부분을 사용자가 찾는다면, 그 Pipeline은 정확성은 Test하지만 Navigation 지연, Bundle 크기, Memory 같은 결과는 보지 못하고 있다는 뜻입니다.
+
+일반 Application 팀도 사정이 비슷합니다. Unit Test와 E2E가 통과하고 Deploy도 성공했는데, 주요 Route가 15% 느려진 사실을 3주 뒤 고객 문의로 알게 되는 경우입니다.
+
+## 가져올 만한 세 가지 아이디어
+
+### 1. A/A' 실행으로 Noise 측정하기
+
+과거 평균 같은 고정 값과 Benchmark를 비교하면 공유 CI 환경에서는 금방 무너집니다. Runner 부하만 달라져도 "Regression"처럼 보이기 때문입니다. 글은 *이전 Version*을 같은 환경에서 두 번(A와 A') 실행하고, 두 결과의 차이를 해당 Scenario의 Noise 하한으로 쓰는 방식을 설명합니다.
+
+도입 비용은 낮습니다. 기준 값을 저장하는 대신 기준 Commit을 후보와 함께 실행합니다.
+
+```ts
+// scripts/bench-compare.ts
+import { runScenario } from "./harness";
+
+const median = (xs: number[]) =>
+  [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+
+async function sample(ref: string, scenario: string, n = 5) {
+  const runs: number[] = [];
+  for (let i = 0; i < n; i++) runs.push(await runScenario(ref, scenario));
+  return median(runs);
+}
+
+export async function compare(base: string, candidate: string, scenario: string) {
+  const a = await sample(base, scenario);
+  const aPrime = await sample(base, scenario); // 같은 코드, 같은 환경
+  const b = await sample(candidate, scenario);
+
+  const noise = Math.abs(a - aPrime) / a;       // 관측된 Noise 하한
+  const delta = (b - a) / a;                     // 후보와 기준의 차이
+  const threshold = Math.max(0.025, noise * 3);  // 2.5%보다 엄격하게 두지 않음
+
+  return { scenario, delta, noise, regressed: delta > threshold };
+}
+```
+
+`Math.max(0.025, noise * 3)`는 글에 나온 내용이 아니라 저희가 둔 예시입니다. 요점은 Threshold가 Scenario에 맞게 적응한다는 것입니다. 안정적인 Scenario에는 엄격한 Gate를, 변동이 큰 Scenario에는 느슨한 Gate를 두어 Flaky한 Gate를 피할 수 있습니다.
+
+### 2. Bisect 전에 다시 실행하기
+
+글에서는 실패한 Scenario를 Bisect하기 전에 재실행한다고 설명합니다. 한 번의 실패 Sample은 "가설"이지 "발견"이 아닙니다. 자동으로 한두 번 재실행하는 것만으로 오탐 대부분이 사라집니다. Flaky한 Gate의 진짜 비용은 On-call 담당자가 Alert를 무시하는 습관이 생기는 것입니다.
+
+### 3. 느린 Drift는 따로 감시하기
+
+Buffer가 있는 실행 단위 Threshold(글에서는 약 2.5%)에는 알려진 약점이 있습니다. 1% 악화가 10번 이어져도 Threshold를 한 번도 넘지 않는다는 점입니다. Next.js 팀은 최신 stable과 최신 prerelease를 직접 비교하는 주간 Benchmark로 이를 보완합니다.
+
+어제의 `main`이 아니라 마지막 Release Tag와 `main`을 비교하는 주간 Job으로 같은 효과를 낼 수 있습니다.
+
+```yaml
+# .github/workflows/perf-drift.yml
+name: perf-drift
+on:
+  schedule:
+    - cron: "0 3 * * 1"   # 매주 월요일
+  workflow_dispatch:
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: npm ci
+      - name: Compare main to last release tag
+        run: |
+          LAST_TAG=$(git describe --tags --abbrev=0)
+          npx tsx scripts/bench-compare.ts "$LAST_TAG" "origin/main"
+```
+
+## 무엇을 측정할 것인가
+
+글은 Benchmark를 네 가지 결과 영역으로 나눕니다. Web Application의 체크리스트로 그대로 쓸 수 있습니다.
+
+- **신뢰성**: Build 실패, Page 로딩 시 5xx
+- **방문자 경험**: Navigation 지연, Form 및 Server Action 왕복, Layout Shift
+- **개발 속도**: Dev Server 시작, Hot Reload 지연, Production Build 시간
+- **운영 비용**: CPU, Memory, 전송 Byte
+
+일반적인 Product 팀의 최소 구성은 Production Build 시간, Client Bundle 크기(gzip), 방문이 많은 Route에 대한 Playwright Navigation 측정 한두 개입니다. Bundle 크기는 결정적인 값이라 Noise 처리가 필요 없어 시작하기 좋습니다. 글에는 Server Bundle에 섞여 들어간 17 KB의 개발 전용 코드를 이 방식으로 잡았고, 수정 후 Server Bundle이 이전보다 16.1% 작아진 사례가 나옵니다.
+
+## 누구에게 알리고, 그다음 어떻게 하는가
+
+Gate는 차단 이후의 담당자와 출구가 정해져 있어야 쓸모가 있습니다. 글의 Bot은 원인 PR까지 Bisect하고 PR 작성자와 On-call 담당자에게 알립니다. 팀은 이후 "앞으로 고친다" 또는 "기능의 비용으로 Regression을 명시적으로 수용한다" 중 하나를 선택하고, 그다음에 Release 차단을 풉니다.
+
+"명시적으로 수용"하는 경로가 중요합니다. 이것이 없으면 팀은 Gate를 조용히 우회하거나 신뢰하지 않게 됩니다. "Bundle +1.1%, 기능 X를 위해 수용" 같은 짧은 기록이 Gate의 신뢰를 지켜 줍니다.
+
+## 단계적 도입 안
+
+1. 먼저 결정적인 지표(Bundle 크기, Build 시간)를 차단하지 않는 PR Comment로 노출합니다.
+2. 시간 기반 지표를 추가하기 전에 A/A' Noise 측정을 넣습니다.
+3. 몇 주간 Data가 쌓이고 Noise 하한을 파악한 뒤에 차단 대상으로 전환합니다.
+4. Release 이력이 몇 번 이상 쌓이면 주간 Drift Job을 추가합니다.
+5. 각 지표의 담당자와 "수용" 절차를 문서로 남깁니다.
+
+## 유의할 점
+
+위 수치는 Next.js 팀의 글에 나온 것이며 저희가 재현한 것이 아닙니다. 그들의 환경은 격리된 Sandbox라 Noise가 크게 줄어듭니다. 공유 CI Runner에서는 변동이 더 크므로 A/A' 단계부터 시작할 가치가 있습니다.
+
+자주 Release하면서 정확성만 Test하고 있다면, 적응형 Threshold가 있는 결과 지표를 두세 개 추가하는 것이 이번 분기에 할 수 있는 효과 큰 CI/CD 개선일 가능성이 높습니다. 저희도 Pipeline 설계를 지원하고 있으며, 출발점은 늘 같습니다. 사용자가 체감할 숫자 세 가지를 고르고, Release마다 측정하는 것입니다.

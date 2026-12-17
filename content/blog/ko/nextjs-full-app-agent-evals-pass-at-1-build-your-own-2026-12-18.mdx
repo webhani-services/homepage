@@ -1,0 +1,91 @@
+---
+title: "Eval이 포화될 때: Next.js Full-App Agent Eval에서 배우는 자사 Codebase용 Eval 구축법"
+description: "Next.js 팀은 문서 참조형 Eval에서 100%에 가깝던 Model이 앱 전체를 다루는 Task에서는 한 자릿수까지 떨어졌다고 보고했습니다. 결과 기반 채점과 pass@1이 왜 적절한지, 자사 Codebase에서 Coding Agent를 평가하는 최소 구성을 소개합니다."
+date: "2026-12-18"
+status: "published"
+tags: ["AI", "LLM", "Testing", "Next.js", "Coding Agents"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-full-app-agent-evals-pass-at-1-build-your-own-2026-12-18"
+---
+
+Coding Agent를 도입한 팀은 몇 주가 지나면 같은 의문에 부딪힙니다. "우리 Codebase에서 정말 좋아지고 있는 걸까, 아니면 느낌일 뿐일까?" Next.js 팀이 12월 10일 공개한 Release 품질 글에는 Framework 쪽에서 같은 문제를 마주한 솔직한 기록이 있고, 여기에 Eval 설계에 관한 구체적인 교훈이 담겨 있습니다. Benchmark 수치에 가려지기 쉬워서 따로 짚어 봅니다.
+
+## 예전 Eval은 포화되었다
+
+초기에 팀은 "문서를 주었을 때 Agent가 올바른 Next.js 코드를 쓸 수 있는가"를 측정했습니다. 글에 따르면 문서가 없거나 선택형 문서 Skill만 있을 때 통과율은 53%, `AGENTS.md`에 짧은 문서 Index를 두면 100%였습니다. 이 결과가 `next` Package 안에 Version에 맞는 문서를 포함하는 결정으로 이어졌습니다.
+
+흥미로운 것은 그다음입니다. 글은 이제 Frontier Model이 `AGENTS.md` 없이도 100%에 도달한다고 말합니다. 이 Suite는 더 이상 차이를 구분하지 못합니다. 값싼 Regression 점검용으로 남겨 두었지만, "개선되고 있는지"를 알려 주지는 못합니다.
+
+좁은 Skill 하나만 측정하는 Eval은 모두 이렇게 됩니다. Model이 그 Skill을 익히면 점수가 천장에 붙고, 더 배울 것이 없어집니다.
+
+## 대체: 앱 전체 Task를 결과로 채점
+
+새 Suite는 Agent에게 쇼핑몰, 콘텐츠 사이트, Dashboard, Agent형 앱 같은 앱 전체를 다루게 합니다. 작업 유형은 기능 추가, Bug 수정, 성능 최적화, 코드 Upgrade 네 가지입니다. Task 아이디어는 실제 운영 Incident와 Agent가 보고한 마찰(friction)에서 나옵니다.
+
+설계에서 특히 눈에 띄는 점이 두 가지 있습니다.
+
+**채점은 코드가 아니라 동작하는 앱을 본다.** Playwright Grader가 Flow, Data 변경, Caching, Core Web Vitals처럼 사용자에게 보이는 동작을 검증합니다. 특정 코드 Pattern을 grep하지 않습니다. 참조 정답과 작성 방식이 달라도 동작이 올바르면 통과합니다.
+
+**지표는 pass@1.** 모든 기능 및 UX 점검이 첫 시도에서 통과해야 합니다. 이전 문서 Eval은 더 관대한 pass@4였습니다. Task를 맡기고 Merge 가능한 결과를 기대하는 개발자의 실제 경험에 가까운 것은 pass@1입니다.
+
+Next.js 16.5.1에서 보고된 결과는 냉정합니다. 예전 Suite에서 100%에 가깝던 소형 Model은 0~4%로 떨어졌고, Frontier Model은 8~42% 사이입니다. 16.4.6에서 16.5.1 사이 통과율은 12%에서 17%로 올랐고 Token은 11% 줄었는데, 팀은 이를 Agent Trace를 읽고 반영한 변경의 성과로 설명합니다.
+
+## Task 자체를 검증하기
+
+유용하다고 느낀 부분이 있습니다. 각 Task를 CI에서 참조 앱, 두 번째 유효한 풀이, 의도적으로 망가뜨린 Control 세 가지에 대해 검증한다는 점입니다. 망가뜨린 Control이 통과하면 Grader가 너무 느슨하고, 두 번째 유효한 풀이가 실패하면 너무 엄격한 것입니다. 글은 절대 실패하지 않는 점검을 찾아내는 Coverage Audit, 오염을 막기 위해 Suite를 비공개로 유지한다는 점도 언급합니다.
+
+많은 팀이 이 단계를 건너뛰고, Agent의 잘못인지 Test의 문제인지를 몇 주씩 논쟁하게 됩니다.
+
+## 자사 Codebase용 최소 구성
+
+Framework 없이도 시작할 수 있습니다. 뼈대는 작습니다.
+
+```ts
+// evals/run.ts
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type Task = {
+  id: string;
+  prompt: string;
+  fixture: string;      // 시작 시점의 앱이 들어 있는 Directory
+  grader: string;       // Playwright spec 경로
+};
+
+export function runTask(task: Task, runAgent: (cwd: string, prompt: string) => void) {
+  const work = mkdtempSync(join(tmpdir(), `eval-${task.id}-`));
+  cpSync(task.fixture, work, { recursive: true });
+
+  runAgent(work, task.prompt); // 시도는 한 번 = pass@1
+
+  try {
+    execFileSync("npx", ["playwright", "test", task.grader], {
+      cwd: work,
+      stdio: "pipe",
+      timeout: 10 * 60_000,
+    });
+    return { id: task.id, passed: true };
+  } catch {
+    return { id: task.id, passed: false };
+  }
+}
+```
+
+Task마다 새 Copy에서 실행하고, Agent에게는 한 번만 시도하게 하며, 판정은 Browser 수준 Test에 맡깁니다. 그리고 Token 수, 소요 시간, 비용을 통과 여부와 함께 기록합니다. 글에서도 이를 추적하며, 통과한 Task당 비용은 통과율만 볼 때보다 더 많은 것을 알려 주는 경우가 많습니다.
+
+## 실무 가이드
+
+- **실제 업무에서 Task를 만듭니다.** 지난 분기에 Close한 Ticket이 지어낸 Task보다 낫습니다. 수정 직전 Commit을 Fixture로 씁니다.
+- **모든 Task에 망가뜨린 Control을 둡니다.** 몇 분이면 되고, 느슨한 Grader가 수치를 부풀리는 것을 막아 줍니다.
+- **pass@1은 시도 횟수와 함께 보고합니다.** Task가 20개라면 12%와 17%의 차이는 반복 실행하지 않는 한 Noise입니다. Next.js 팀은 95% 신뢰구간을 공개하겠다고 했습니다. 사내에서도 같은 규율을 지키는 것이 좋습니다.
+- **Set는 비공개로 유지합니다.** Task가 공개 Repository나 Prompt에 들어가면 일반화 성능을 측정하지 못합니다.
+- **점수만이 아니라 Trace를 읽습니다.** 글에서 가장 실행으로 이어진 발견은 Trace에서 나왔습니다. 시도의 거의 절반이 로컬 Error 문서를 읽고 있어서 이를 Package에 포함했고, 문서를 깔끔한 Markdown으로 바꿔 Token 크기를 14~19% 줄였습니다. Agent의 움직임은 프로젝트의 어디가 헷갈리는지 알려 줍니다.
+
+## 고객 프로젝트에서의 의미
+
+팀에 Coding Agent를 확산한다면 답해야 할 질문은 "일상적인 Task 중 몇 %를 첫 시도에 올바르게 끝내고, 비용은 얼마인가"입니다. Vendor Benchmark나 Demo로는 답이 나오지 않습니다. 실제 Task 15~30개를 동작 기준으로 채점하는 작은 비공개 Suite는 답을 줍니다.
+
+여기 나온 수치는 Next.js 팀이 자사 Framework에 대해 쓴 글의 것이며 저희가 독자 검증한 것이 아닙니다. 다만 수치와 무관하게 방법은 타당합니다. 포화된 Eval을 피하고, 결과를 채점하고, 실제 사용 방식에 맞는 가장 엄격한 시도 횟수를 쓰고, Test 자체도 검증한다는 네 가지입니다.

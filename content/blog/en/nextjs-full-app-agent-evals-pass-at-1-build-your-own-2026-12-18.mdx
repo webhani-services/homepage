@@ -1,0 +1,91 @@
+---
+title: "When the Eval Saturates: Lessons from Next.js's Full-App Agent Evals and How to Build Your Own"
+description: "Next.js reports that models scoring near 100% on a docs-lookup eval drop to single digits on full-app tasks. What changed, why pass@1 with outcome-based grading is the right bar, and a minimal pattern for evaluating coding agents on your own codebase."
+date: "2026-12-18"
+status: "published"
+tags: ["AI", "LLM", "Testing", "Next.js", "Coding Agents"]
+thumbnail: ""
+author: "webhani"
+slug: "nextjs-full-app-agent-evals-pass-at-1-build-your-own-2026-12-18"
+---
+
+Most teams that adopt a coding agent end up asking the same question a few weeks in: is it actually getting better at our codebase, or does it just feel that way? The Next.js team's December 10 post on release quality includes a candid account of the same problem from the framework side, and it contains a concrete lesson about evals that is easy to miss among the benchmark numbers.
+
+## The old eval saturated
+
+Early on, the team measured whether agents could write correct Next.js code when given documentation. According to the post, models passed 53% of the time with no docs or with an optional docs skill, and 100% when a short docs index was placed in `AGENTS.md`. That result justified bundling version-matched docs inside the `next` package.
+
+The follow-up is the interesting part: the post says frontier models now reach 100% even without `AGENTS.md`. The suite stopped discriminating. It is kept as a cheap regression check, but it can no longer tell you whether anything is improving.
+
+This happens to every eval that tests one narrow skill. Once models are good at it, the score is pinned at the ceiling, and you learn nothing from it.
+
+## The replacement: full-app tasks, graded on outcomes
+
+The new suite, as described, asks agents to work on whole applications (storefronts, content sites, dashboards, agentic apps) across four kinds of work: adding features, fixing bugs, optimizing performance, and upgrading code. Task ideas come from production incidents and from friction reports submitted by agents.
+
+Two design choices stand out.
+
+**Grading looks at the running app, not the code.** Playwright graders check user-visible behavior: flows, mutations, caching, Core Web Vitals. They do not grep for particular patterns. A solution that differs from the reference but behaves correctly passes.
+
+**The metric is pass@1.** Every functional and UX check must pass on the first attempt. Their earlier docs evals used pass@4, which is more forgiving. For a developer who delegates a task and expects a mergeable result, pass@1 reflects the real experience.
+
+The results reported for Next.js 16.5.1 are sobering: smaller models that were near 100% on the old suite fall to 0–4%, and frontier models land between 8% and 42%. Over 16.4.6 to 16.5.1, the pass rate rose from 12% to 17% with 11% fewer tokens, which the team attributes in part to changes made after reading agent traces.
+
+## Validating the tasks themselves
+
+A detail we found useful: each task is validated in CI against a reference app, a second valid solution, and a deliberately broken control. If the broken control passes, the grader is too lenient. If the second valid solution fails, the grader is too strict. The post also mentions coverage audits that flag checks which never fail, since those add no information, and says the suite is kept private to avoid contamination.
+
+Teams usually skip this and then spend weeks debating whether a failing agent run is the agent's fault or the test's.
+
+## A minimal version for your own codebase
+
+You do not need a framework to start. The skeleton is small:
+
+```ts
+// evals/run.ts
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type Task = {
+  id: string;
+  prompt: string;
+  fixture: string;      // directory containing the starting app
+  grader: string;       // Playwright spec path, e.g. evals/graders/cart.spec.ts
+};
+
+export function runTask(task: Task, runAgent: (cwd: string, prompt: string) => void) {
+  const work = mkdtempSync(join(tmpdir(), `eval-${task.id}-`));
+  cpSync(task.fixture, work, { recursive: true });
+
+  runAgent(work, task.prompt); // one attempt: this is pass@1
+
+  try {
+    execFileSync("npx", ["playwright", "test", task.grader], {
+      cwd: work,
+      stdio: "pipe",
+      timeout: 10 * 60_000,
+    });
+    return { id: task.id, passed: true };
+  } catch {
+    return { id: task.id, passed: false };
+  }
+}
+```
+
+Run each task on a fresh copy, give the agent a single attempt, and let a browser-level test decide. Then record tokens, wall-clock time, and cost alongside the pass flag; the post tracks these too, and cost per passing task is often more informative than the pass rate alone.
+
+## Practical guidance
+
+- **Source tasks from real work.** Tickets you actually closed last quarter make better tasks than invented ones. Take the commit before the fix as the fixture.
+- **Include a broken control for every task.** It takes minutes and prevents a lenient grader from inflating your numbers.
+- **Report pass@1, with the number of trials.** With 20 tasks, the difference between 12% and 17% is noise unless you repeat runs. The Next.js team says it will publish 95% confidence intervals; follow the same discipline internally.
+- **Keep the set private.** If your tasks end up in a public repo or in prompts, they stop measuring generalization.
+- **Read traces, not just scores.** The most actionable findings in the post came from traces: nearly half of trials read local error docs, so those pages were bundled; converting docs to clean Markdown cut their token size by 14–19%. Agents show you where your project is hard to navigate.
+
+## Why this matters for client work
+
+If you are rolling out a coding agent across a team, the question to answer is "what fraction of our routine tasks does it complete correctly on the first try, at what cost?" Vendor benchmarks do not answer that, and neither does a demo. A small private suite of 15 to 30 real tasks, graded on behavior, does.
+
+The figures here are the Next.js team's own, from a post about their own framework, and we have not independently verified them. The method, though, is sound regardless of the numbers: avoid saturated evals, grade outcomes, use the strictest attempt count that matches how people actually use the tool, and validate the tests themselves.
