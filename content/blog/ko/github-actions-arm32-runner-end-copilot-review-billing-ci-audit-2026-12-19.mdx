@@ -1,0 +1,94 @@
+---
+title: "GitHub Actions ARM32 Hosted Runner 종료와 Copilot Code Review 과금 변경: CI 점검 Checklist"
+description: "이번 달 예정된 GitHub의 두 가지 변경. Hosted Runner의 ARM32 Job 실행 종료와 12월 30일부터 Organization에 청구되는 Copilot Code Review. 영향을 받는지 확인하는 방법을 정리합니다."
+date: "2026-12-19"
+status: "published"
+tags: ["GitHub Actions", "CI/CD", "DevOps", "Docker", "비용 관리"]
+thumbnail: ""
+author: "webhani"
+slug: "github-actions-arm32-runner-end-copilot-review-billing-ci-audit-2026-12-19"
+---
+
+연말 전에 짧게 점검해 둘 만한 GitHub의 예정 변경이 두 가지 있습니다. Community Feed가 전한 GitHub Changelog에 따르면, GitHub Actions Hosted Runner는 Windows와 Linux에서 ARM32 Job 실행 지원을 2026년 12월 8일까지 종료합니다. 또한 Copilot License를 가진 Member의 Copilot Code Review는 과금 방식을 선택하지 않은 경우 12월 30일부터 Organization에 청구됩니다.
+
+이 날짜들은 원본 Changelog가 아니라 2차 정보를 모은 Feed를 통해서만 확인했습니다. 세부 사항은 "확인의 계기"로 받아들이시고, 조치하기 전에 github.blog/changelog와 Organization의 Billing 설정에서 1차 정보를 읽어 보시기 바랍니다. 아래의 점검 방식은 어느 쪽이든 그대로 쓸 수 있습니다.
+
+## 조용한 CI 변경이 까다로운 이유
+
+이런 종료 공지는 main Branch를 요란하게 깨뜨리는 경우가 드뭅니다. 일주일째 빨간 불인 Nightly Job이나 아무도 예상하지 못한 청구 항목으로 모습을 드러냅니다. 사전에 찾기는 쉽지만 사후에 찾으면 번거롭습니다. 1월에 Postmortem을 쓰는 것보다 지금 30분 점검하는 편이 낫습니다.
+
+## 점검 1: ARM32를 대상으로 하는 Job이 있는가
+
+Hosted Runner의 ARM32는 틈새 영역이어서 대부분의 팀에서는 아무것도 나오지 않습니다. 해당되는 경우는 주로 임베디드 기기, Raspberry Pi 급 Hardware, 오래된 Mobile Toolchain을 대상으로 빌드하는 팀입니다. ARM32가 Pipeline에 스며드는 경로는 세 가지가 흔합니다.
+
+**Runner Label 직접 지정.** Workflow에서 `arm64`가 아닌 `arm`을 포함한 Runner Label이나 Matrix 항목을 찾습니다.
+
+```bash
+# ARM Runner Label이나 Architecture를 언급하는 Workflow
+git grep -nE 'runs-on:.*(arm|ARM)' -- .github/workflows
+git grep -nE 'arm/v7|armv7|armhf|arm32' -- .github .
+```
+
+**Docker Multi-platform Build.** `docker buildx` Step에 `linux/arm/v7`이 있으면 32bit ARM Image를 빌드하는 것입니다. Hosted x86 또는 ARM64 Runner에서는 보통 Emulation으로 처리되며, ARM32 Host에서 Job을 실행하는 방식과는 다른 메커니즘입니다. 우리 빌드가 어느 쪽에 해당하는지는 GitHub 공지에서 확인하십시오.
+
+```yaml
+- uses: docker/build-push-action@v6
+  with:
+    platforms: linux/amd64,linux/arm64,linux/arm/v7   # 이 줄을 확인
+```
+
+**Test Matrix와 Cross-compilation.** Go, Rust, C 프로젝트에는 `GOARCH=arm`, `armv7-unknown-linux-gnueabihf`, `arm-linux-gnueabihf` 같은 Toolchain이 나열된 경우가 있습니다. 이들은 보통 64bit Host에서 실행되는 Cross-compilation Target이지만, 사용자가 아직 의존하는 산출물이 무엇인지 알려 줍니다.
+
+검색 결과가 나왔다면 던져야 할 질문은 "어떻게 계속 돌릴까"가 아니라 "ARM32 산출물을 누가 쓰는가"입니다. 아무도 쓰지 않는다면 Target을 제거합니다. 쓰는 사람이 있다면 Self-hosted Runner를 쓰거나, Cross-compile 후 Emulation에서 Test하는 경로를 계획합니다. Emulation 기반 Test는 느리고 Timing에 의존하는 Bug를 놓치기 쉽다는 점에 유의하십시오.
+
+## 점검 2: Copilot Code Review 비용은 누가 내는가
+
+두 번째는 과금 변경입니다. 같은 Feed에 따르면 Copilot License를 가진 Member의 Copilot Code Review에 대해 과금 방식을 선택하지 않은 Organization은 12월 30일부터 Organization에 청구됩니다.
+
+기술적인 Migration은 아니지만 뜻밖의 지출이 생기기 쉬운 부분이므로 Governance 항목으로 다룹니다.
+
+1. Organization의 Billing 및 Copilot 설정에서 Code Review 과금 옵션을 찾는다
+2. Organization에 청구할지, 지원되는 경우 개별 License 보유자에게 맡길지 명시적으로 결정한다
+3. 설정에서 가능하다면 예산이나 지출 한도를 설정하고 Alert를 추가한다
+4. 팀에 알린다. 모든 Pull Request에 자동 Review를 켜면 그것이 사용 패턴이 되고 비용이 발생한다는 점을 알려 두는 것이 좋다
+
+중요한 질문은 "비싼가"보다 "의도한 선택인가"입니다. 어느 쪽을 택했느냐보다, 그 판단이 사내 Runbook에 기록되어 있는 것이 더 가치 있습니다.
+
+## 겸사겸사 하는 CI 위생 점검
+
+Workflow Directory를 이미 열었다면, 적은 비용으로 효과가 큰 점검이 몇 가지 있습니다.
+
+**Third-party Action은 Commit SHA로 고정합니다.** CI 생태계에서 이어진 최근의 Supply Chain 사고를 고려하면, Secret에 접근하는 Job에서 `@v4` 같은 가변 Tag를 쓰는 것은 위험합니다. SHA로 고정하고 Dependabot이나 Renovate가 갱신하게 하면 Review 가능한 형태로 업데이트할 수 있습니다.
+
+**`permissions`를 명시합니다.** `permissions:` 블록이 없는 Workflow는 Repository의 기본값을 상속합니다. Workflow마다 최소 권한을 선언하고, 필요한 Job에서만 올립니다.
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<full-commit-sha>
+```
+
+**실행되지 않는 Job을 찾습니다.** 아무도 배포하지 않는 Platform의 Matrix 항목은 종료 공지 때마다 피해를 보는 단골입니다. 지우면 CI가 짧아지고 앞으로의 돌발 상황도 줄어듭니다.
+
+**Runner Image Label을 확인합니다.** `ubuntu-latest`는 GitHub의 일정에 따라 움직입니다. Toolchain 버전에 민감한 Build라면 명시적인 Image Label로 고정하고, 의도한 시점에 Upgrade하십시오.
+
+## 권장하는 진행 방식
+
+- 위의 `git grep` 두 가지를 main Repository만이 아니라 모든 Repository에서 실행합니다. 잊힌 Tooling Repository에 오래된 Target이 남아 있는 경우가 많습니다.
+- ARM32가 나오면 대응 방법을 고르기 전에 산출물의 사용자부터 파악합니다.
+- 12월 30일 전에 Copilot 과금 방식을 의도적으로 선택하고 기록합니다.
+- 이 기회에 Action SHA 고정과 `permissions` 명시도 함께 처리합니다.
+
+어느 것도 대단한 작업은 아닙니다. 가치는 Release Build가 실패한 뒤에 알게 되는 대신, 여유 있는 평일에 미리 처리한다는 데 있습니다.
+
+## 정리
+
+- 날짜는 2차 정보에서 얻은 것이므로 두 변경 모두 GitHub의 Changelog에서 확인합니다
+- `arm/v7`, `armhf`, ARM Runner Label을 검색해 영향 여부를 확인합니다
+- Copilot Review 과금은 담당자와 한도를 정하는 Governance 사안으로 다룹니다
+- 점검과 함께 Action의 SHA 고정과 `permissions` 명시를 진행합니다
