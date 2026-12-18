@@ -1,0 +1,113 @@
+---
+title: "Claude Async Tools Reach GA in the Messages API: Designing Long-Running Tools Your Agent Can Wait On"
+description: "Anthropic made async tools generally available in the Messages API on December 9. What changes for agent loops, why your application owns the state, and a design for slow tools."
+date: "2026-12-19"
+status: "published"
+tags: ["Claude", "AI Agents", "Tool Use", "API Design", "LLM"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-async-tools-ga-messages-api-long-running-tool-design-2026-12-19"
+---
+
+Anthropic announced on December 9 that async tools are generally available in the Claude Messages API, and in public beta in Claude Managed Agents. The feature addresses a familiar problem: a tool call that takes minutes (a build, a data export, a deployment check) blocks the whole conversation until it returns.
+
+This post covers what the feature changes, what it deliberately leaves to your application, and how to shape slow tools so an agent can keep working while they run. Details below come from Anthropic's public documentation and announcement; check the current docs for exact field names before you implement, since the beta surface for Managed Agents differs from the Messages API.
+
+## The problem with synchronous tool calls
+
+In a standard tool-use loop the model emits a tool call, your code runs it, and the model waits for the result before it can continue. That is fine for a database lookup. It is painful for anything slow:
+
+- A test suite that takes eight minutes.
+- A report generator that polls an external service.
+- A human approval step.
+
+Teams have worked around this for years with ad hoc patterns: return a job ID immediately, add a separate `check_job` tool, and hope the model polls sensibly. That works, but the polling logic lives in prompts and tool descriptions, and models sometimes poll too eagerly or forget to poll at all.
+
+Async tools make "this work is still running" a first-class state. A long-running custom tool can report that it is in progress, and the model can reply to the user or call other tools in the meantime.
+
+## What is different in the Messages API
+
+According to Anthropic's documentation and third-party write-ups, the key design decision is where state lives. In the Messages API, your application tracks the state of each running call. The API does not store it for you and does not enforce a timeout on a pending call. That is a deliberate trade: the API stays stateless, and you decide how long a job may run and where its status is kept.
+
+In practice that means your agent loop now has three responsibilities it did not have before:
+
+1. Record which tool calls are still pending, and with what identifiers.
+2. Deliver results back when the work finishes, even if the conversation has moved on.
+3. Decide what happens when a job never finishes.
+
+Async tools are available on Claude Opus 4.8 and newer models. On Amazon Bedrock, Google Cloud, and Microsoft Foundry, they are available only in the Messages API, not in Managed Agents.
+
+## What is different in Managed Agents
+
+Managed Agents takes a different route. You enable the feature when you create the session by setting `async_tools` to `{"type": "enabled"}`, and requests carry the `managed-agents-2026-04-01` beta header. With it on, the agent no longer calls built-in, MCP, and custom tools directly. It writes short scripts that call them, Anthropic's servers run those scripts, and tool results go back to the script that made the call.
+
+Two consequences matter operationally:
+
+- The agent waits until a script produces output, a script ends, or a message arrives. Other work can interleave, so event ordering in your logs will look different from a synchronous session.
+- If a call needs a result from your application, your client must answer it when the event arrives. A client that is slow to answer stalls the session.
+
+The documentation also notes that these sessions are not eligible for zero data retention or HIPAA workloads, and that transcripts persist until you delete them. For regulated clients, that is a gating question before any design discussion.
+
+## A design for slow tools
+
+Whichever surface you use, the shape of a good long-running tool is the same. Treat it like a small job API.
+
+```ts
+type JobStatus = "running" | "succeeded" | "failed";
+
+interface JobRecord {
+  id: string;
+  toolCallId: string;      // correlates with the model's call
+  status: JobStatus;
+  startedAt: number;
+  deadlineAt: number;      // enforced by you, not the API
+  result?: unknown;
+  error?: string;
+}
+
+async function startExport(args: { dataset: string }, toolCallId: string) {
+  const job: JobRecord = {
+    id: crypto.randomUUID(),
+    toolCallId,
+    status: "running",
+    startedAt: Date.now(),
+    deadlineAt: Date.now() + 15 * 60_000,
+  };
+  await jobs.put(job);          // durable store, not process memory
+  await queue.enqueue("export", { jobId: job.id, ...args });
+  return job;
+}
+```
+
+Points worth copying from this sketch:
+
+**Persist job state outside the process.** If your agent loop lives in a serverless function, in-memory maps vanish between invocations. Use a database or key-value store keyed by the tool call identifier.
+
+**Own the deadline.** Because the Messages API does not time out a pending call, a worker crash leaves a call open forever unless you sweep for it. A periodic job that marks overdue records `failed` and returns an error result keeps conversations from hanging.
+
+**Make workers idempotent.** At-least-once delivery from a queue means a job can start twice. Key side effects on the job ID.
+
+**Return small results.** The result goes back into the model's context. Store the large artifact elsewhere and return a reference and a summary.
+
+## Safety: slow does not mean unattended
+
+Long-running calls tend to be the consequential ones: deployments, migrations, payments. Anthropic's documentation includes separate safety guidance for risky steps in async sessions, and it is worth reading before you give an agent a tool that changes production.
+
+Our rule of thumb: an async tool that mutates state should have an explicit confirmation step in front of it, and the job record should capture who or what authorized it. Concurrency raises the stakes, because the model may issue a second, conflicting call while the first is still running. Guard against that in the tool itself (a lock per resource, or rejecting a start request when one is already pending) rather than relying on the prompt.
+
+## Should you adopt it now?
+
+For most teams, the answer depends on whether you already have a polling workaround.
+
+- **If you have a `start_job` / `check_job` pair that works**, there is no urgency. Migrate when you next touch that code, and use the chance to move deadline and state handling into your own job layer.
+- **If your agent blocks on slow tools and users wait**, the GA Messages API feature is a good fit, provided you are on Opus 4.8 or newer.
+- **If you want the platform to run the loop**, Managed Agents is worth a pilot, but it is beta and has the data-handling limits above.
+
+Whichever you choose, write down the failure modes first: what happens on timeout, on worker crash, on duplicate start, and on a result that arrives after the user has left. Async tools remove the blocking, but they move responsibility for those cases into your code, and that is where most production incidents will come from.
+
+## Takeaways
+
+- Async tools let the model continue while a tool runs; the Messages API leaves state and timeouts to your application.
+- Persist job state durably, enforce your own deadlines, and make workers idempotent.
+- Keep results small and confirm destructive actions before the job starts.
+- Check data-handling constraints (ZDR, HIPAA) before using Managed Agents for client work.
