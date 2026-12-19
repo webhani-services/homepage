@@ -1,0 +1,108 @@
+---
+title: "ローカルコーディングモデルの評価方法: Meta Muse Glimmer ほかを測る小さなハーネス"
+description: "Muse Glimmer は Meta が単一 GPU や Mac 上のローカルエージェントとコーディング向けに位置づける、Apache 2.0 の 30B モデルです。ベンダーのベンチマークは出発点にすぎません。自社のタスクで動くかを測る小さなハーネスを紹介します。"
+date: "2026-12-20"
+status: "published"
+tags: ["LLM", "Local LLM", "AI Coding Assistant", "Testing", "Python"]
+thumbnail: ""
+author: "webhani"
+slug: "muse-glimmer-local-coding-model-evaluation-harness-2026-12-20"
+---
+
+Meta は 2026 年 8 月に Muse Glimmer を公開しました。Apache 2.0 ライセンスの 30B パラメータ・マルチモーダルモデルで、ローカルエージェントとローカルでのコーディングを想定しています。Meta によれば、約 4 ビットに量子化すると 20 GB 未満になり、単一のコンシューマー GPU や Mac で動作します。llama.cpp、Apple MLX、Ollama、LM Studio、vLLM、ExecuTorch に対応しています。SWE-Bench Verified のスコアは 76.0 と報告されており、投機的デコーディング用のドラフトモデルが付属し、RTX 5090 で約 3.1 倍の高速化とされています。一方でモデルカードには、複数ステップの推論でまだ誤りを起こしうると明記されています。
+
+リリースから数か月が経ちましたが、年末の計画時期になると、クライアントから同じ質問が続きます。「ネットワークの外に出せないコードを、自社のハードウェアで動くコーディングモデルで扱えないか」。Glimmer は試す価値のある候補です。ただ、「十分に使えるか」は自社のコードとタスクによって決まり、公開ベンチマークでは分かりません。これらの数値は Meta によるもので、私たちが目にした範囲では第三者による再現は確認できていません。
+
+この記事では、自分たちで制御できる部分、つまり小さく再現可能なハーネスについて説明します。
+
+## ベンチマークのスコアが当てはまりにくい理由
+
+SWE-Bench Verified は、固定されたオープンソース Python リポジトリ群で実際の Issue を解決できるかを測ります。一般的な指標として有用ですが、次の 3 点で自社の状況とは異なります。
+
+- 自社の言語・フレームワークの組み合わせ、社内ライブラリ、規約はベンチマークに含まれていません。
+- ベンチマークは特定のエージェント構成で実行されます。スコアは重みだけでなく、周囲のツールループにも左右されます。
+- 量子化で挙動が変わります。ノート PC に載る 4 ビット版は、見出しの数値を出したモデルそのものではありません。
+
+したがって、答えるべき問いはもっと狭くなります。実際にデプロイする量子化とツール構成で、自社の代表的なタスクのうち何割が通るか、です。
+
+## 自社の履歴からタスクセットを作る
+
+リポジトリの履歴から、テストで正否を確認できるタスクを 20〜40 件選びます。
+
+- 回帰テストが付いた小さなバグ修正。
+- テストが先に、または同時に書かれた機能追加。
+- 既存のテストスイートが判定基準になるリファクタリング。
+
+それぞれについて、変更前のコミット、エンジニアが書くような形のタスク説明、変更後に通るべきテストコマンドを記録します。本番アクセスや秘密情報が必要なタスクは除外します。
+
+## 最小限のランナー
+
+Ollama、LM Studio、vLLM はいずれも OpenAI 互換の HTTP エンドポイントを公開できるので、1 つのランナーでローカルモデルとホスティングモデルの両方を扱えます。以下のスケッチは、unified diff を出力させて適用し、テストを実行します。エージェントループは意図的に省いており、単発のパッチ品質、つまり下限を測ります。
+
+```python
+import json, shlex, subprocess, tempfile, pathlib
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:11434/v1", api_key="unused")
+MODEL = "your-local-model-tag"
+
+def run_task(task: dict) -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = pathlib.Path(tmp) / "repo"
+        subprocess.run(["git", "clone", "-q", task["repo"], str(repo)], check=True)
+        subprocess.run(["git", "checkout", "-q", task["base"]], cwd=repo, check=True)
+
+        context = "\n\n".join(
+            f"### {p}\n{(repo / p).read_text()}" for p in task["files"]
+        )
+        resp = client.chat.completions.create(
+            model=MODEL,
+            temperature=0,
+            messages=[
+                {"role": "system", "content": "Reply with a unified diff only."},
+                {"role": "user", "content": f"{task['description']}\n\n{context}"},
+            ],
+        )
+        patch = resp.choices[0].message.content
+
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=repo, input=patch, text=True, capture_output=True,
+        )
+        if applied.returncode != 0:
+            return False
+        tests = subprocess.run(shlex.split(task["test_cmd"]), cwd=repo)
+        return tests.returncode == 0
+
+tasks = json.load(open("tasks.json"))
+results = {t["id"]: run_task(t) for t in tasks}
+print(f"pass@1: {sum(results.values())}/{len(results)}")
+```
+
+同じファイルを 2〜3 のモデルに対して実行します。現在使っているホスティングモデル、デプロイ予定の量子化での Glimmer、可能ならもう 1 つのオープンウェイトモデルです。`temperature` は 0 に固定し、モデルタグ、量子化、ランタイムのバージョンをスコアと一緒に記録してください。この 3 つはいずれも結果を変えます。
+
+## 採用判断に効く数値も取る
+
+合格率は判断材料の 1 つにすぎません。同じ実行で次も記録します。
+
+- **タスクあたりのレイテンシ。** 実機での値です。合格数が多くても 1 回に 4 分かかるモデルは、対話的な利用では不利かもしれません。
+- **メモリの余裕。** 24 GB のマシンで 20 GB のモデルを動かすと、エディタ、ブラウザ、コンテキストキャッシュの余地がほとんど残りません。
+- **失敗の形。** 壊れた diff、適用できないパッチ、適用できるがテストに落ちるパッチを数えます。それぞれ対処が違い、プロンプトの改善、編集フォーマットの変更、モデル自体の力不足のいずれかを示します。
+
+壊れた diff が多い場合は、モデルを替えるより、出力形式をファイル全体の置換や検索置換ブロックに変えるほうが効くことがよくあります。
+
+## ローカルモデルの現実的な用途
+
+私たちの経験では、30B クラスのローカルモデルの現実的な役割は、難しい複数ファイルの作業でフロンティアモデルを置き換えることではありません。データを環境の外に出せない場合、ホスティング API へのレイテンシが問題になる場合、低難度の編集が大量にあってトークン課金が割に合わない場合です。コード検索と説明、ボイラープレート生成、コミットメッセージの下書き、一次レビューコメントなどが該当します。
+
+そこから導かれるのは、ハイブリッド構成です。定型的な作業、機密性の高い作業、大量の作業はローカルに、難しい作業はホスティングモデルに任せます。どこで線を引くかは、上のタスクセットが自社のデータで教えてくれます。
+
+## まとめ
+
+1. ベンダーのベンチマークは「試す理由」であり、結果ではありません。
+2. 検証可能なタスクを 20〜40 件、リポジトリの履歴から一度作り、新しいモデルのたびに再利用する。
+3. 実際にデプロイする量子化とランタイムで評価する。
+4. 合格率だけでなく、レイテンシ、メモリ、失敗の種類も記録する。
+5. 1 つのモデルを全体に選ぶのではなく、タスクの種類ごとに担当モデルを決める。
+
+Apache 2.0 というライセンスは、これまでの多くのオープンウェイトモデルにあった法的な障害を取り除きます。技術的な障害を越えられるかどうかは、自社のタスクでしか確認できません。

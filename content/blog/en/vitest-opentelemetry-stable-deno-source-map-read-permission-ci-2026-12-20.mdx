@@ -1,0 +1,84 @@
+---
+title: "Tracing Your Test Suite: Vitest's OpenTelemetry Support and Deno's Tighter Source Map Permissions"
+description: "A weekly toolchain digest reports that Vitest moved OpenTelemetry out of experimental and that Deno 2.9.9 requires read permission for source maps loaded from disk. What each means for CI, and how to adopt them without surprises."
+date: "2026-12-20"
+status: "published"
+tags: ["Testing", "Monitoring", "OpenTelemetry", "CI/CD", "Deno"]
+thumbnail: ""
+author: "webhani"
+slug: "vitest-opentelemetry-stable-deno-source-map-read-permission-ci-2026-12-20"
+---
+
+Two small items in the JavaScript toolchain release notes for the week of December 7 are worth a closer look, because both touch CI. According to a weekly release digest from releases.sh, Vitest promoted its OpenTelemetry support out of experimental status and began attributing console output to the individual test attempt that produced it. The same digest reports that in Deno 2.9.9, source maps resolved from disk now require read permission.
+
+We could only confirm these through the digest, so check the Vitest and Deno release notes for exact option names and versions before changing a pipeline. This post covers why the changes matter and how to adopt them safely, without relying on specific configuration keys.
+
+## Why trace a test run
+
+Most teams already treat production as something to observe and tests as something that is either green or red. That leaves a gap when a suite gets slow or flaky. The usual tools tell you that a job took 14 minutes. They do not tell you which files, which setup hooks, or which retries took the time.
+
+OpenTelemetry gives test runs the same vocabulary you already use for services: spans with durations, attributes, and parent-child relationships, exported over OTLP to whatever backend you run. With a trace of a CI run you can answer questions like:
+
+- Which test files dominate wall-clock time, and is it the tests or the global setup?
+- How long does environment startup (database, browser, containers) take compared to test bodies?
+- Which tests were retried, and how often does a retry rescue them?
+
+The second change, attributing console output to a specific attempt, helps on the debugging side. When a test is retried, interleaved logs from attempt one and attempt two are easy to misread. Output tied to the attempt that produced it removes a common source of confusion in flaky-test triage.
+
+## Adopting it without surprises
+
+Treat test telemetry as a new data stream with a cost and a trust boundary, and roll it out in steps.
+
+**1. Start in one repository, one branch.** Enable it on a single project's main-branch CI, not on every pull request. Trace volume scales with the number of runs.
+
+**2. Use the standard OpenTelemetry environment variables.** The OpenTelemetry SDK specification defines variables such as `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `OTEL_RESOURCE_ATTRIBUTES`. Setting them in the workflow keeps backend choices out of the test config. A sketch for GitHub Actions:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      OTEL_SERVICE_NAME: web-app-tests
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${{ vars.OTLP_ENDPOINT }}
+      OTEL_RESOURCE_ATTRIBUTES: >-
+        ci.provider=github-actions,
+        vcs.ref=${{ github.ref_name }},
+        ci.run.id=${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx vitest run
+```
+
+Enable Vitest's telemetry in its own configuration as described in its documentation; the environment variables above only control where data goes and how it is labeled.
+
+**3. Label every run.** Attach the commit, branch, and run ID as resource attributes. A trace you cannot connect to a specific run is hard to use.
+
+**4. Keep the endpoint a variable, not a secret in the repository.** If the collector requires a token, store it in your CI secret store and pass it through the standard headers variable. Never print it in logs. Fork pull requests do not receive secrets, so telemetry will be off for them. That is usually the correct behavior.
+
+**5. Decide what is allowed in attributes.** Test names and file paths are fine. Avoid attaching environment dumps, request payloads, or fixtures that contain customer data.
+
+## The Deno change
+
+Deno's permission model is deny-by-default, and the reported change closes a small gap: reading a source map from disk now counts as a file read and needs `--allow-read`. For most projects this shows up as a new permission prompt or a failure in a CI step that previously worked, typically when a stack trace is being mapped back to TypeScript sources.
+
+The correct response is not to widen permissions to everything. Scope them:
+
+```bash
+deno run --allow-read=./src,./dist --allow-net=api.example.com ./dist/main.js
+```
+
+Grant read access to the directories that contain your compiled output and its maps, and nothing wider. If you run Deno tests in CI, pin the Deno version in the workflow and read the release notes before bumping it, so a permission change appears as a deliberate pull request and not as a red build on an unrelated branch.
+
+## What we recommend
+
+1. Pilot test tracing on one repository. Judge it by whether it answered a question you could not answer before.
+2. Configure exporters through standard OpenTelemetry environment variables, and label every run with commit and run ID.
+3. Review which attributes are exported before enabling it for private repositories with sensitive fixtures.
+4. For Deno, scope `--allow-read` to specific directories and pin the runtime version in CI.
+5. Verify both changes against the official release notes. A digest is a pointer, not a source of record.
+
+Neither change is large. Together they push in the same direction: CI that tells you why it is slow, and a runtime that is explicit about what it reads.

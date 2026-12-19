@@ -1,0 +1,100 @@
+---
+title: "Anthropic Risk Report 업데이트: Model Vendor의 정책 변화를 Architecture에 반영하는 방법"
+description: "12월 10일 Anthropic은 자동화된 AI R&D 리스크 평가를 'low'에서 'uncertain'으로 변경했습니다. Product 변경은 아니지만, 단일 Vendor 의존도를 점검할 좋은 계기입니다."
+date: "2026-12-20"
+status: "published"
+tags: ["LLM", "AI", "Architecture", "Security", "Vendor Risk"]
+thumbnail: ""
+author: "webhani"
+slug: "anthropic-risk-report-update-automated-ai-rd-model-vendor-risk-2026-12-20"
+---
+
+2026년 12월 10일 Anthropic은 8월에 공개한 Risk Report의 업데이트를 발표했습니다. 변경된 평가는 두 가지입니다. 자동화된 AI 연구개발(AI R&D)의 치명적 리스크는 "low"에서 "uncertain"으로, Misalignment 리스크는 "very low"에서 "low"로 바뀌었습니다. 회사는 미공개 최신 Model에서 AI의 연구 능력이 빠르게 향상된 것을 Evaluation으로 확인했다고 설명합니다. 동시에 연구가 완전히 자동화된 것은 아니며, Model이 스스로 후속 Model을 처음부터 만드는 단계는 아니라고 밝혔습니다.
+
+읽을 때 주의할 점이 두 가지 있습니다. 먼저 "uncertain"은 더 높은 위험 단계로의 격상이 아닙니다. 리스크가 낮다고 자신 있게 말하기 어려워졌다는 뜻입니다. 또한 이번 업데이트는 Security를 강조합니다. Model이 AI 연구에 능숙해질수록 Weight가 유출되었을 때의 피해가 커진다는 논리입니다.
+
+오늘 당장 API가 바뀌는 것은 아닙니다. 그럼에도 Engineering 블로그에서 다루는 이유는, 이런 문서가 "최상위 Model에 대한 접근 조건이 앞으로 어떻게 달라질 수 있는가"를 보여 주는 초기 Signal이고, 그런 상황에서 자사 Product가 어떻게 되는지 문서로 정리해 둔 팀이 거의 없기 때문입니다.
+
+## 확인된 사실과 추측을 구분합니다
+
+확인된 것은 평가 변경, 그 이유, Weight 보호에 대한 강조입니다. 추측에 불과한 것은 이것이 접근 통제 강화, 릴리스 주기 둔화, 사용 정책 강화로 이어지느냐입니다. 그렇게 될 수도, 아닐 수도 있습니다. 특정 예측에 맞춰 설계하기보다, 어느 경우가 와도 견딜 수 있게 설계하는 편이 현실적입니다.
+
+다른 Provider도 마찬가지입니다. OpenAI와 Google 역시 유사한 안전 Framework를 공개하고 있으며 이 문서들도 바뀝니다. 모두 의존성 리스크의 입력값으로 취급하시기 바랍니다.
+
+## 단일 Vendor 결합은 어디에 숨어 있는가
+
+고객사 시스템을 리뷰해 보면 Model 이름이 한 곳에 하드코딩된 경우는 드뭅니다. 결합은 여러 곳에 퍼져 있습니다.
+
+- **특정 Model의 습성에 맞춘 Prompt.** 출력 형식, 거부 동작, Tool 호출 방식은 Model마다 다릅니다.
+- **특정 Model용 Evaluation만 있는 상태.** 대안을 채점할 수 없으면 자신 있게 전환할 수 없습니다.
+- **Tool Schema와 Agent Loop.** 특정 Provider의 Function Calling 규격을 전제하기 쉽습니다.
+- **운영 제약.** Rate Limit, Context 길이, 가격이 용량 계획에 박혀 있습니다.
+- **인증 정보와 네트워크 경로.** 한 Provider용으로만 설정된 경우가 많습니다.
+
+Deprecation, 정책 제한, 장애 등 Vendor 사정으로 Model을 바꿔야 하면 이 항목들이 한꺼번에 영향을 받습니다.
+
+## 최소한의 Routing 계층
+
+별도의 Platform은 필요 없습니다. 순서가 있는 Fallback 목록을 가진 얇은 Routing 함수로 대부분 대응할 수 있습니다. 아래는 TypeScript 예시이며, `call`은 기존에 사용하는 Client 구현을 가정합니다.
+
+```typescript
+type ModelRef = { provider: string; model: string };
+
+const CHAIN: ModelRef[] = JSON.parse(process.env.MODEL_CHAIN ?? "[]");
+
+class ModelUnavailableError extends Error {}
+
+export async function complete(
+  prompt: string,
+  call: (m: ModelRef, prompt: string) => Promise<string>,
+): Promise<{ text: string; used: ModelRef }> {
+  const errors: unknown[] = [];
+  for (const ref of CHAIN) {
+    try {
+      const text = await call(ref, prompt);
+      return { text, used: ref };
+    } catch (err) {
+      // 가용성/정책 계열 오류만 다음 Model로 넘기고, 버그는 그대로 던집니다.
+      if (!isRetryableOnOtherModel(err)) throw err;
+      errors.push(err);
+    }
+  }
+  throw new ModelUnavailableError(
+    `All models failed: ${errors.map(String).join("; ")}`,
+  );
+}
+
+function isRetryableOnOtherModel(err: unknown): boolean {
+  const status = (err as { status?: number })?.status;
+  return status === 429 || status === 403 || (status ?? 0) >= 500;
+}
+```
+
+설계상 짚을 점은 두 가지입니다. Chain을 Configuration에 두었으므로 Deploy 없이 변경할 수 있습니다. 그리고 어떤 Model이 응답했는지 반환하므로, Traffic이 조용히 Fallback 쪽으로 쏠려도 알아챌 수 있습니다.
+
+Routing 코드는 쉬운 부분입니다. Fallback Model이 자사 업무에서 충분한 출력을 내지 못하면 의미가 없습니다.
+
+## Model에 의존하지 않는 Evaluation Set을 유지합니다
+
+중요한 LLM 기능마다 실제 데이터에 가까운 예시 20~50개와, Model의 표현에 의존하지 않는 합격/불합격 기준을 준비합니다. 구조화 출력은 Schema 검증, 코드 생성은 Test 실행, 분류는 정답 Label과의 비교입니다. 이 Set을 Primary와 Fallback 양쪽에 정기적으로 실행하고 점수를 저장합니다.
+
+Vendor 발표가 나왔을 때 "전환하면 비용이 얼마나 드는가"에 추측이 아니라 숫자로 답할 수 있습니다. 새 Model을 시험하는 비용도 "Project"에서 "명령어 하나"로 줄어듭니다.
+
+## 이용자 측 Security도 점검합니다
+
+Anthropic이 강조하는 것은 Weight 보호이며, 이는 Provider의 책임입니다. 이용자 측에도 할 일이 있습니다.
+
+- API Key를 Service 단위, 환경 단위로 분리하고 정기적으로 Rotation합니다.
+- Coding Agent가 운영 환경의 Secret을 읽지 못하게 합니다. Repository와 Shell History에 인증 정보를 남기지 않습니다.
+- 어떤 Request를 어떤 Model이 처리했는지 Log로 남겨, 사고 시 영향 범위를 확인할 수 있게 합니다.
+- 전송하는 Data를 확인합니다. 계약 조건과 Data 보존 설정은 Provider와 Plan에 따라 다릅니다.
+
+## webhani의 권장 사항
+
+1. 어떤 기능이 어떤 Model에 의존하고 Fallback이 무엇인지 한 페이지로 정리합니다.
+2. Model 식별자는 Configuration에 두고 코드 경로에 넣지 않습니다.
+3. 핵심 LLM 기능 3개에 대해 Model 비의존적 Evaluation Set을 만듭니다.
+4. Vendor의 리스크/정책 업데이트는 공개 시점에 읽습니다. 즉시 대응할 필요는 없지만 존재는 알고 있어야 합니다.
+5. Fallback Evaluation을 분기마다, 그리고 주요 Model 릴리스 후에 다시 실행합니다.
+
+Risk Report 자체는 AI 연구의 최전선에 관한 문서이며, 여러분의 청구서 처리 Pipeline과 직접 관련된 것은 아닙니다. 다만 Model Vendor의 결정 하나로 Product가 예고 없이 멈추는 일이 없도록, 오후 하루를 들여 대비해 둘 충분한 이유는 됩니다.
