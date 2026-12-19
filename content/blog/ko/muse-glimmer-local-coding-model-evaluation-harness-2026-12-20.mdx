@@ -1,0 +1,108 @@
+---
+title: "Local Coding Model 평가하기: Meta Muse Glimmer 등을 측정하는 작은 Harness"
+description: "Muse Glimmer는 Meta가 단일 GPU나 Mac에서 쓰는 Local Agent와 Coding용으로 내놓은 Apache 2.0 라이선스의 30B Model입니다. Vendor Benchmark는 출발점일 뿐이며, 자사 Task에서 동작하는지 측정하는 작은 Harness를 소개합니다."
+date: "2026-12-20"
+status: "published"
+tags: ["LLM", "Local LLM", "AI Coding Assistant", "Testing", "Python"]
+thumbnail: ""
+author: "webhani"
+slug: "muse-glimmer-local-coding-model-evaluation-harness-2026-12-20"
+---
+
+Meta는 2026년 8월 Muse Glimmer를 공개했습니다. Apache 2.0 라이선스의 30B 파라미터 멀티모달 Model이며, Local Agent와 Local Coding을 겨냥합니다. Meta에 따르면 약 4비트로 Quantization하면 20GB 미만이 되어 단일 Consumer GPU나 Mac에서 실행할 수 있고, llama.cpp, Apple MLX, Ollama, LM Studio, vLLM, ExecuTorch를 지원합니다. SWE-Bench Verified 점수는 76.0으로 보고되었고, Speculative Decoding용 Drafter Model이 함께 제공되어 RTX 5090에서 약 3.1배 속도 향상이 있다고 합니다. 한편 Model Card에는 여러 단계의 추론에서 여전히 오류가 날 수 있다고 명시되어 있습니다.
+
+공개된 지 몇 달이 지났지만, 연말 계획 시기가 되면 고객사에서 같은 질문이 계속 나옵니다. "Network 밖으로 내보낼 수 없는 코드를 자사 Hardware에서 돌리는 Coding Model로 다룰 수 없을까?" Glimmer는 시험해 볼 만한 후보입니다. 다만 "충분히 쓸 만한가"는 자사 코드와 Task에 달려 있어서 공개 Benchmark로는 알 수 없습니다. 위 수치는 Meta가 발표한 것이며, 저희가 확인한 범위에서는 제3자의 재현 결과를 찾지 못했습니다.
+
+이 글은 직접 통제할 수 있는 부분, 즉 작고 반복 가능한 Harness를 다룹니다.
+
+## Benchmark 점수가 잘 들어맞지 않는 이유
+
+SWE-Bench Verified는 고정된 오픈소스 Python Repository 모음에서 실제 Issue를 해결하는지 측정합니다. 일반적인 지표로는 유용하지만, 자사 상황과는 적어도 세 가지가 다릅니다.
+
+- 자사의 언어/Framework 조합, 내부 Library, 코딩 규약은 Benchmark에 들어 있지 않습니다.
+- Benchmark는 특정 Agent 구성으로 실행됩니다. 점수는 Weight만이 아니라 주변의 Tool Loop에도 좌우됩니다.
+- Quantization은 동작을 바꿉니다. 노트북에 올라가는 4비트 Build는 대표 수치를 낸 Model 그대로가 아닙니다.
+
+따라서 답해야 할 질문은 더 좁습니다. 실제로 Deploy할 Quantization과 Tooling으로, 자사의 대표 Task 중 몇 퍼센트가 통과하는가입니다.
+
+## 자사 이력으로 Task Set 만들기
+
+Repository 이력에서 Test로 정답을 확인할 수 있는 Task를 20~40개 고릅니다.
+
+- 회귀 Test가 함께 있는 작은 버그 수정.
+- Test가 먼저 또는 함께 작성된 기능 추가.
+- 기존 Test Suite가 판정 기준이 되는 Refactoring.
+
+각 Task마다 변경 전 Commit, 엔지니어가 쓸 법한 형태의 Task 설명, 변경 후 통과해야 하는 Test 명령을 기록합니다. 운영 환경 접근이나 Secret이 필요한 Task는 제외합니다.
+
+## 최소한의 Runner
+
+Ollama, LM Studio, vLLM은 모두 OpenAI 호환 HTTP Endpoint를 제공할 수 있으므로 Runner 하나로 Local Model과 Hosted Model을 함께 다룰 수 있습니다. 아래 예시는 Unified Diff를 출력하게 하고, 적용한 뒤 Test를 실행합니다. Agent Loop는 의도적으로 뺐기 때문에 단발 Patch 품질, 즉 하한선을 측정합니다.
+
+```python
+import json, shlex, subprocess, tempfile, pathlib
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:11434/v1", api_key="unused")
+MODEL = "your-local-model-tag"
+
+def run_task(task: dict) -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = pathlib.Path(tmp) / "repo"
+        subprocess.run(["git", "clone", "-q", task["repo"], str(repo)], check=True)
+        subprocess.run(["git", "checkout", "-q", task["base"]], cwd=repo, check=True)
+
+        context = "\n\n".join(
+            f"### {p}\n{(repo / p).read_text()}" for p in task["files"]
+        )
+        resp = client.chat.completions.create(
+            model=MODEL,
+            temperature=0,
+            messages=[
+                {"role": "system", "content": "Reply with a unified diff only."},
+                {"role": "user", "content": f"{task['description']}\n\n{context}"},
+            ],
+        )
+        patch = resp.choices[0].message.content
+
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=repo, input=patch, text=True, capture_output=True,
+        )
+        if applied.returncode != 0:
+            return False
+        tests = subprocess.run(shlex.split(task["test_cmd"]), cwd=repo)
+        return tests.returncode == 0
+
+tasks = json.load(open("tasks.json"))
+results = {t["id"]: run_task(t) for t in tasks}
+print(f"pass@1: {sum(results.values())}/{len(results)}")
+```
+
+같은 파일을 두세 개 Model에 대해 실행합니다. 현재 쓰는 Hosted Model, Deploy 예정 Quantization의 Glimmer, 가능하면 다른 Open-weight Model 하나입니다. `temperature`는 0으로 고정하고, Model Tag, Quantization, Runtime 버전을 점수와 함께 기록하십시오. 세 가지 모두 결과를 바꿉니다.
+
+## 도입 판단에 영향을 주는 수치도 함께 수집합니다
+
+통과율은 판단 재료 중 하나일 뿐입니다. 같은 실행에서 다음도 기록합니다.
+
+- **Task당 Latency.** 실제 Hardware에서의 값입니다. 통과 수가 많아도 한 번에 4분이 걸리는 Model은 대화형 사용에서는 불리할 수 있습니다.
+- **Memory 여유.** 24GB Machine에서 20GB Model을 돌리면 Editor, Browser, Context Cache가 쓸 공간이 거의 남지 않습니다.
+- **실패 유형.** 깨진 Diff, 적용되지 않는 Patch, 적용되지만 Test에 실패하는 Patch를 따로 셉니다. 각각 원인이 다르며 Prompt 개선, 편집 Format 변경, Model 자체의 한계 중 하나를 가리킵니다.
+
+깨진 Diff가 많다면 Model을 바꾸는 것보다 출력 형식을 파일 전체 교체나 검색-치환 Block으로 바꾸는 편이 더 효과적인 경우가 많습니다.
+
+## Local Model의 현실적인 용도
+
+저희 경험상 30B급 Local Model의 현실적인 역할은 어려운 다중 파일 작업에서 Frontier Model을 대체하는 것이 아닙니다. Data를 환경 밖으로 내보낼 수 없는 경우, Hosted API로의 Latency가 문제인 경우, 낮은 난이도의 수정이 대량으로 발생해 Token 과금이 부담되는 경우입니다. 코드 검색과 설명, Boilerplate 생성, Commit Message 초안, 1차 Review Comment 등이 해당합니다.
+
+여기서 하이브리드 구성이 나옵니다. 정형적이거나 민감하거나 대량인 작업은 Local Model에, 어려운 작업은 Hosted Model에 맡깁니다. 경계를 어디에 둘지는 위의 Task Set이 자사 Data로 알려 줍니다.
+
+## 정리
+
+1. Vendor Benchmark는 "시험해 볼 이유"이지 결과가 아닙니다.
+2. 검증 가능한 Task 20~40개를 Repository 이력에서 한 번 만들고, 새 Model마다 재사용합니다.
+3. 실제로 Deploy할 Quantization과 Runtime으로 평가합니다.
+4. 통과율뿐 아니라 Latency, Memory, 실패 유형도 기록합니다.
+5. Model 하나를 전체에 쓰기보다 Task 종류별로 담당 Model을 정합니다.
+
+Apache 2.0 라이선스는 이전의 많은 Open-weight Model이 안고 있던 법적 장애물을 없애 줍니다. 기술적 장애물을 넘는지는 자사 Task로만 확인할 수 있습니다.

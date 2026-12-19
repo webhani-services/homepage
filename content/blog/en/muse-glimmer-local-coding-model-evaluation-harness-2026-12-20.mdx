@@ -1,0 +1,108 @@
+---
+title: "Evaluating a Local Coding Model: A Small Harness for Meta's Muse Glimmer and Others"
+description: "Muse Glimmer is an Apache 2.0, 30B-parameter model Meta positions for local agents and coding on a single GPU or Mac. Vendor benchmarks are a starting point. Here is a small harness for measuring whether it works on your tasks."
+date: "2026-12-20"
+status: "published"
+tags: ["LLM", "Local LLM", "AI Coding Assistant", "Testing", "Python"]
+thumbnail: ""
+author: "webhani"
+slug: "muse-glimmer-local-coding-model-evaluation-harness-2026-12-20"
+---
+
+Meta released Muse Glimmer in August 2026: a 30B-parameter multimodal model under the Apache 2.0 license, aimed at local agents and local coding. Meta says it runs on a single consumer GPU or a Mac once quantized to about 4 bits (under 20 GB), and it works with llama.cpp, Apple MLX, Ollama, LM Studio, vLLM, and ExecuTorch. Meta reports 76.0 on SWE-Bench Verified, and a companion drafter model for speculative decoding that it says gives about a 3.1x speedup on an RTX 5090. Its own model card warns that the model may still make errors in multi-step reasoning.
+
+The release is a few months old, but we keep getting the same question from clients at year-end planning: "Can we run a coding model on our own hardware, for code that cannot leave the network?" Glimmer is a reasonable candidate to test. The honest answer to "is it good enough" depends on your code and your tasks, and a published benchmark cannot tell you that. These numbers come from Meta; they have not been independently reproduced in anything we have read.
+
+This post is about the part you can control: a small, repeatable harness.
+
+## Why benchmark scores transfer poorly
+
+SWE-Bench Verified measures resolution of real issues in a fixed set of open-source Python repositories. That is a useful general signal, but your situation differs in at least three ways:
+
+- Your language and framework mix, your internal libraries, and your conventions are not in the benchmark.
+- Benchmarks run with a particular agent scaffold. A model's score depends on the tool loop around it as much as on the weights.
+- Quantization changes behavior. A 4-bit build that fits on a laptop is not the model that produced the headline number.
+
+So the question to answer is narrower: with the quantization and tooling we would actually deploy, what fraction of our own representative tasks pass?
+
+## Build a task set from your own history
+
+Pick 20 to 40 tasks from your repository's history where the correct outcome is verifiable by tests:
+
+- Small bug fixes that came with a regression test.
+- Feature additions with a test written before or alongside.
+- Refactors where the existing test suite is the oracle.
+
+For each, record the commit before the change, the task description as an engineer would write it, and the test command that must pass afterwards. Exclude tasks that need production access or secrets.
+
+## A minimal runner
+
+Ollama, LM Studio, and vLLM can all expose an OpenAI-compatible HTTP endpoint, so one runner covers local and hosted models alike. The sketch below asks for a unified diff, applies it, and runs the tests. It deliberately omits an agent loop, so it measures single-shot patch quality, which is the floor.
+
+```python
+import json, shlex, subprocess, tempfile, pathlib
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:11434/v1", api_key="unused")
+MODEL = "your-local-model-tag"
+
+def run_task(task: dict) -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = pathlib.Path(tmp) / "repo"
+        subprocess.run(["git", "clone", "-q", task["repo"], str(repo)], check=True)
+        subprocess.run(["git", "checkout", "-q", task["base"]], cwd=repo, check=True)
+
+        context = "\n\n".join(
+            f"### {p}\n{(repo / p).read_text()}" for p in task["files"]
+        )
+        resp = client.chat.completions.create(
+            model=MODEL,
+            temperature=0,
+            messages=[
+                {"role": "system", "content": "Reply with a unified diff only."},
+                {"role": "user", "content": f"{task['description']}\n\n{context}"},
+            ],
+        )
+        patch = resp.choices[0].message.content
+
+        applied = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            cwd=repo, input=patch, text=True, capture_output=True,
+        )
+        if applied.returncode != 0:
+            return False
+        tests = subprocess.run(shlex.split(task["test_cmd"]), cwd=repo)
+        return tests.returncode == 0
+
+tasks = json.load(open("tasks.json"))
+results = {t["id"]: run_task(t) for t in tasks}
+print(f"pass@1: {sum(results.values())}/{len(results)}")
+```
+
+Run the same file against two or three candidates: your current hosted model, Glimmer at the quantization you would deploy, and perhaps one other open-weight model. Keep `temperature` at 0 and record the model tag, quantization, and runtime version alongside the score, because all three change results.
+
+## Add the numbers that decide adoption
+
+Pass rate is only one input. Capture these in the same run:
+
+- **Latency per task** on the actual hardware. A model that passes more tasks but takes four minutes per attempt may be worse in practice for interactive use.
+- **Memory headroom.** A 20 GB model on a 24 GB machine leaves little room for the editor, browser, and context cache.
+- **Failure shape.** Count malformed diffs, patches that do not apply, and patches that apply but fail tests. These point to different fixes: better prompting, a different edit format, or a model that is simply too weak.
+
+If many failures are malformed diffs, switching the output format to whole-file replacement or search-and-replace blocks often helps more than switching models.
+
+## What local models are good for
+
+In our experience, the realistic use for a 30B-class local model is not replacing a frontier model for hard, multi-file work. It is covering the cases where data cannot leave the environment, where latency to a hosted API is a problem, or where a large volume of low-complexity edits makes per-token pricing unattractive. Examples include code search and explanation, boilerplate generation, commit message drafts, and first-pass review comments.
+
+A hybrid setup follows from that: a local model for routine, sensitive, or high-volume tasks and a hosted model for the difficult ones. The task set above tells you where to draw the line, using your own data.
+
+## Takeaways
+
+1. Treat vendor benchmarks as a reason to try a model, not as a result.
+2. Build 20 to 40 verifiable tasks from your repository history once. Reuse them for every new model.
+3. Evaluate at the quantization and runtime you would actually deploy.
+4. Record latency, memory, and failure type, not only pass rate.
+5. Decide per task category which model handles it, rather than choosing one model for everything.
+
+The Apache 2.0 license removes a legal obstacle that many earlier open-weight models carried. Whether Glimmer clears the technical one is something only your own tasks can show.
