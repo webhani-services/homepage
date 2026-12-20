@@ -1,0 +1,93 @@
+---
+title: "모델 Vendor의 정책 변경은 의존성 리스크입니다: Claude 사전학습 지원 제한 보도에서 얻는 교훈"
+description: "Anthropic이 Claude의 LLM 사전학습 지원을 제한할 것이라는 보도가 나왔습니다. 최종 범위와 관계없이, Vendor 정책 변경을 장애가 아닌 설정 변경으로 처리하도록 AI 기능을 설계하는 방법을 정리합니다."
+date: "2026-12-21"
+status: "published"
+tags: ["LLM", "Claude", "AI 거버넌스", "아키텍처", "Vendor 리스크"]
+thumbnail: ""
+author: "webhani"
+slug: "anthropic-pretraining-assistance-restriction-model-vendor-policy-risk-2026-12-21"
+---
+
+12월 20일 CNBC와 Axios는 Anthropic이 차기 Opus 모델부터 Claude가 새로운 AI 모델의 사전학습(pretraining)을 돕지 못하도록 제한할 계획이라고 보도했습니다. 보도에 따르면 제한 대상은 LLM 사전학습 연구이며, 금융 모델, 추천 시스템, 사기 탐지 같은 용도는 계속 허용됩니다. 구독 해지를 촉구하는 반발이 일고 있다는 내용도 함께 전해졌습니다.
+
+저희는 1차 발표문을 직접 확인하지 못했고, 2차 보도들 사이에서도 모델명과 시기에 관한 서술이 엇갈립니다. 또한 Anthropic은 올해 앞서 특정 모델에서 프론티어 LLM 개발 지원을 제한하는 Safeguard를 설명했고, 이후 해당 요청이 조용히 Fallback되는 대신 사유가 표시되도록 바꾼 바 있습니다. 새 제한의 최종 범위는 기사 제목이 아니라 Anthropic의 공식 문서로 확인하시기 바랍니다.
+
+이 글의 주제는 정책의 옳고 그름이 아닙니다. 모델 API 위에 제품을 만드는 팀에게 이 사례가 무엇을 보여 주는가입니다.
+
+## 대부분의 팀은 지금 영향을 받지 않지만, 메커니즘은 중요합니다
+
+웹 애플리케이션, 사내 도구, 고객 지원 자동화를 만든다면 사전학습 연구 제한에 걸릴 일은 거의 없을 것입니다. 실무적인 쟁점은 다른 곳에 있습니다. **모델 Vendor는 모델이 무엇을 하고 무엇을 하지 않을지를 바꿀 수 있고, 여러분의 제품은 그 변경을 그대로 물려받습니다.**
+
+변경은 다음과 같은 형태로 도착합니다.
+
+- 이전에는 답이 오던 곳에서 거부가 반환됨
+- 다른 모델로의 조용한 Fallback
+- 필수 필드 추가, 에러 형식 변경, 모델 Alias 폐기
+- 동작과 무관한 가격·제공 여부 변경
+
+어느 것도 특별하지 않습니다. 서드파티 의존성의 일반적인 수명 주기입니다. 모델 API도 결제 Provider나 클라우드 Region과 같은 방식으로 다뤄야 한다고 생각합니다.
+
+## 거부와 Fallback을 명시적으로 설계합니다
+
+모든 호출이 사용 가능한 응답을 돌려준다고 가정한 코드에서는 정책 변경이 곧 Production Bug가 됩니다. "모델이 거절했다", "모델이 교체되었다"를 정식 결과로 취급하십시오.
+
+```typescript
+type ModelResult =
+  | { kind: "ok"; text: string; model: string }
+  | { kind: "refused"; reason?: string; model: string }
+  | { kind: "error"; retryable: boolean; message: string };
+
+async function generate(prompt: string): Promise<ModelResult> {
+  const res = await callProvider(prompt); // 직접 만든 얇은 Wrapper
+  if (res.stopReason === "refusal") {
+    // 모델 ID와 함께 기록해 정책 변화를 시계열로 추적합니다
+    metrics.increment("llm.refusal", { model: res.model });
+    return { kind: "refused", reason: res.refusalReason, model: res.model };
+  }
+  return { kind: "ok", text: res.text, model: res.model };
+}
+```
+
+필드 이름은 Provider와 SDK 버전마다 다르므로 최신 API Reference를 확인하십시오. 중요한 것은 아이디어입니다. 결과를 Type으로 표현해, 거부 시 어떻게 할지를 모든 호출부가 결정하게 만드는 것입니다.
+
+실무 포인트는 두 가지입니다.
+
+1. **모든 응답에 모델 식별자를 기록합니다.** Vendor가 일부 요청을 다른 모델로 보내더라도, 품질 불만으로 추측하지 않고 Log에서 바로 알 수 있습니다.
+2. **거부율에 Alert을 설정합니다.** Prompt가 그대로인데 거부율이 계단식으로 변했다면, 정책이나 모델 변경의 첫 신호인 경우가 많습니다.
+
+## 직접 소유하는 평가 Set
+
+대표 Prompt와 기대 속성을 소수 준비해 주기적으로 실행하면 동작 변화를 알 수 있습니다. 정교할 필요는 없습니다.
+
+- 실제 제품에서 익명화한 Prompt 30~100개
+- 자동화하기 쉬운 검사: Schema 유효성, 필수 항목 존재, 거부 감지, 길이 범위
+- 모델이 바뀔 때마다, 그리고 매주 실행하고 결과를 저장
+
+이것이 없으면 Vendor 쪽 동작 변화를 사용자 문의로 알게 됩니다.
+
+## Provider는 경계에서 교체 가능하게 유지합니다
+
+거창한 추상화는 필요하지 않습니다. Provider 호출, 모델 이름, Retry 규칙을 하나의 얇은 Module이 소유하면, Workload를 다른 모델이나 Provider로 옮기는 일이 설정 변경과 평가 실행으로 끝납니다.
+
+저희의 기준은 다음과 같습니다.
+
+- Prompt, 모델 ID, Parameter는 설정에 두고 비즈니스 로직에 흩뿌리지 않습니다.
+- 응답은 한 경계에서 자체 Type으로 정규화합니다.
+- 실제로 쓸 두 번째 Provider가 생기기 전에는 Multi-provider Router를 만들지 않습니다. 교체 가능한 경계는 저렴하지만, 선제적인 Router는 그렇지 않습니다.
+
+## 이용 정책도 Due Diligence의 대상입니다
+
+이용 정책은 계약 표면의 일부입니다. 특히 규제가 엄격하거나 연구에 가까운 영역의 프로젝트에서는 다음을 권합니다.
+
+- 시스템 설계 시점에 어떤 버전의 정책이 적용되었는지 기록
+- Vendor의 정책 변경 및 모델 폐기 공지 구독
+- AI 기능마다 "이 범주의 요청이 제한되면 어떻게 되는가"를 점검
+
+답이 "기능이 깨지는데 아무도 모른다"라면, 그것이 먼저 고쳐야 할 부분입니다.
+
+## webhani의 시각
+
+특정 Vendor의 제한에 찬성하든 반대하든, 그것은 Vendor의 제품이며 Vendor의 결정입니다. 엔지니어링 관점의 올바른 대응은 그런 결정을 견디는 시스템을 만드는 것입니다. Type으로 표현한 거부, 모델 식별자 Log, 직접 소유한 평가 Set, 얇은 Provider 경계는 하루 이틀의 작업으로 가능하며, 정책 변경을 Incident에서 Ticket으로 바꿔 줍니다.
+
+AI 기능을 계획 중이고 Vendor 경계 설계에 대한 의견이 필요하시다면 언제든 상담해 주십시오.

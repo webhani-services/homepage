@@ -1,0 +1,86 @@
+---
+title: "PostgreSQL Moves to Bimonthly Minor Releases in 2027: Adjusting Your Patch Process"
+description: "PostgreSQL will ship minor releases on the second Thursday of even-numbered months starting February 2027. What changes for patch windows, managed services, and CI, and how to adapt without increasing risk."
+date: "2026-12-21"
+status: "published"
+tags: ["PostgreSQL", "Database", "Patch Management", "DevOps", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "postgresql-bimonthly-minor-releases-2027-patch-cadence-2026-12-21"
+---
+
+On December 11, the PostgreSQL Global Development Group announced that it will move its minor update releases to a more frequent schedule. Starting in February 2027, minor releases are planned for the second Thursday of every even-numbered month. According to the announcement and the mailing-list thread, the stated motivation is getting bug and security fixes out sooner, in light of a sharp increase in reports.
+
+The dates listed for 2027 are February 11, April 8, June 10, August 12, October 14, and December 9. Discussion on the mailing list framed the change as something to evaluate during the year, with a possible return to a quarterly schedule if it does not work out. We did not find a confirmed final decision, so check the official release schedule before you build a calendar around it. Third-party summaries indicate the branch support policy is unchanged.
+
+## What actually changes for you
+
+The cadence moves from roughly four minor releases a year to six. For a team running self-managed PostgreSQL, that is 50% more opportunities to patch, and 50% more chances to fall behind.
+
+Three effects are worth planning for:
+
+1. **Patch windows get more frequent.** If your process takes two days of coordination per minor upgrade, you now spend about twelve days a year on it.
+2. **The gap between "fix available" and "fix applied" can shrink.** That is the point of the change. It only helps if your process can use it.
+3. **Managed services will lag by different amounts.** Cloud providers qualify each minor release before offering it. Their lag, not the upstream date, is what governs you if you use RDS, Cloud SQL, or a similar service. Check their published release calendars.
+
+Out-of-cycle security releases have historically been possible in PostgreSQL. Do not assume the new schedule removes that, and do not assume the fixed dates are the only dates you will ever see.
+
+## Minor upgrades should be boring
+
+PostgreSQL's versioning policy has long promised that minor releases contain only bug and security fixes and do not change the on-disk format. That is what makes a frequent cadence tolerable. The goal is to make a minor upgrade a routine, low-ceremony operation:
+
+- **Replica first.** Upgrade standbys, verify, fail over or upgrade the primary. The binary swap is small; the restart is the part users feel.
+- **Automate the rollout.** If you use Ansible, a Kubernetes operator, or a managed service, the upgrade should be one reviewed change, not a runbook someone follows from memory.
+- **Test against the new minor in CI before production.** A scheduled job that runs your test suite against the latest minor catches the rare regression early.
+
+```yaml
+# Illustrative GitHub Actions matrix: test against the latest minors of supported majors
+jobs:
+  test:
+    strategy:
+      matrix:
+        postgres: ["17", "18", "19"]   # use the major versions you actually run
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}   # tag tracks the latest minor
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci && npm test
+```
+
+Floating major tags such as `postgres:18` pick up the newest minor, which is exactly what you want in CI. In production, pin to an exact minor version and change it deliberately.
+
+## Decide a policy instead of deciding each time
+
+A cadence change is a good moment to write down what you do when a release lands. We suggest a simple tiered policy:
+
+| Release content | Target time to apply |
+|---|---|
+| Security fix rated high or critical, or affecting a feature you use | Within days, outside the normal window |
+| Security fix not affecting your configuration | Next regular window |
+| Bug fixes only | Next regular window, may skip one if nothing relevant |
+
+The important part is the first row. A bimonthly schedule does not mean bimonthly patching. If a vulnerability affects an extension or authentication method you use, waiting for the next calendar slot is a choice you should make consciously.
+
+Read the release notes rather than the version number. Notes usually say whether a fix requires extra steps, such as rebuilding indexes or reinstalling extensions, and those steps are what turn a trivial upgrade into a long one.
+
+## Check your extensions and tooling
+
+Frequent minor releases interact with the rest of your stack:
+
+- Extensions compiled against server headers may need rebuilding or new packages after some releases. Confirm how you receive them (distribution packages, a PGDG repository, container image rebuilds).
+- Container images should be rebuilt on a schedule so you pick up the new minor without a manual bump.
+- Monitoring should record the running server version, so you can answer "which fleet is behind?" with a query instead of an inventory exercise.
+
+## Our view
+
+Moving from quarterly to bimonthly is a small change on paper and a meaningful one for operations. Teams that already treat minor upgrades as routine will barely notice. Teams that postpone them because each one feels risky will find the new cadence uncomfortable, and that discomfort is useful: it points at the part of the process that needs automation.
+
+If your PostgreSQL patching is still a manual runbook, this is a reasonable moment to fix that, before the first 2027 release on February 11.
