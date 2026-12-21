@@ -1,0 +1,101 @@
+---
+title: "Install-Time Defense for CI Runners: Lessons from a Typosquatted GitHub Package"
+description: "A typosquat of a GitHub Actions package reached 206k downloads before removal. Practical controls for npm installs in CI: ignore-scripts, lockfile enforcement, least-privilege tokens, and egress limits."
+date: "2026-12-22"
+status: "published"
+tags: ["Security", "CI/CD", "GitHub Actions", "npm", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "ci-runner-install-time-defense-typosquat-ignore-scripts-2026-12-22"
+---
+
+In November 2025, Veracode reported an npm package named `@acitons/artifact`, a transposition of the real `@actions/artifact`. According to Veracode, it had more than 206,000 downloads, six versions carried a post-install hook, and the payload checked for GitHub Actions environment variables before sending collected data out. Hackread and The Hacker News later reported that GitHub described the packages as part of an internal red-team exercise, not a live campaign.
+
+That detail changes the story but not the lesson. The technique is cheap, the payload only activated inside CI runners, and 206,000 installs suggest that plenty of pipelines resolved a package nobody had deliberately chosen. Through 2026 the same pattern has kept appearing in other incidents, and GitHub has been tightening npm and Actions defaults in response. This post is about the part you control: what happens on your runner at install time.
+
+## Why the runner is the target
+
+A CI runner is a good place to attack because it combines three things: it runs code from the internet, it often holds credentials (a registry token, a cloud role, `GITHUB_TOKEN`), and few people watch what it does. A payload that only fires when CI environment variables are present will also look clean to anyone who installs the package on a laptop to inspect it.
+
+The attack surface during `npm install` is lifecycle scripts. `preinstall`, `install`, and `postinstall` run arbitrary code with the privileges of the job.
+
+## Control 1: Do not run lifecycle scripts by default
+
+```bash
+npm ci --ignore-scripts
+```
+
+Most projects need scripts from only a handful of dependencies, such as a native module build or a browser download for tests. Run everything with scripts disabled, then rebuild only what you have decided to trust:
+
+```bash
+npm ci --ignore-scripts
+npm rebuild esbuild sharp
+```
+
+You can also set it for the whole repository in `.npmrc`:
+
+```ini
+ignore-scripts=true
+```
+
+Expect some breakage on first adoption. A failing build tells you which packages depend on install scripts, and that list is useful in itself. Package managers such as pnpm have their own allow-list mechanisms for build scripts; check the documentation of the one you use rather than assuming `npm` flags carry over.
+
+## Control 2: Make the lockfile authoritative
+
+A typosquat reaches you when someone types a wrong name, or when a tool or an AI assistant suggests one. Two habits close most of that gap:
+
+- Use `npm ci`, not `npm install`, in CI. It fails if `package.json` and the lockfile disagree and never rewrites the lockfile.
+- Review lockfile diffs. A new top-level dependency in a PR that claims to be a typo fix is a red flag. A small CI check can list added packages:
+
+```bash
+git diff origin/main -- package-lock.json \
+  | grep -E '^\+\s+"node_modules/' \
+  | sed -E 's/.*"node_modules\/(.*)".*/\1/'
+```
+
+This is crude, but it puts new package names in front of a reviewer instead of burying them in a 4,000-line diff.
+
+If coding agents add dependencies in your repositories, the same review applies with more urgency. Models can suggest plausible package names that do not exist, and attackers can register those names.
+
+## Control 3: Give the job nothing worth stealing
+
+Assume a malicious install script runs. What can it reach?
+
+- Set workflow permissions explicitly and minimally:
+
+```yaml
+permissions:
+  contents: read
+```
+
+- Do not expose publish tokens to the install step. Pass secrets only to the step that needs them, and keep install and publish in separate jobs.
+- Prefer short-lived OIDC credentials for cloud access over long-lived keys stored as secrets.
+- Do not run installs of untrusted pull request code in a job that has secrets. This is the core of the `pull_request_target` problems that GitHub has been addressing with safer defaults.
+
+## Control 4: Limit what the runner can send out
+
+The red-team payload exfiltrated data. If the runner can only reach your registry mirror, your artifact store, and a short list of hosts, the exfiltration step fails. For self-hosted runners, enforce this at the network layer. For GitHub-hosted runners, egress control is harder; check which options your plan and tooling provide rather than assuming it is available.
+
+## Control 5: Pin and verify third-party Actions
+
+The same logic applies to `uses:` lines. Pin third-party actions to a full commit SHA, not a tag. A tag can be moved; a SHA cannot.
+
+```yaml
+- uses: actions/checkout@<full-commit-sha>  # v-tag noted in comment
+```
+
+Tools such as Dependabot can update pinned SHAs and show you the diff.
+
+## What we recommend
+
+If you do one thing this week, switch your CI installs to `npm ci --ignore-scripts` and add an explicit rebuild list. It costs an hour, it breaks loudly, and it removes the most common execution path for install-time malware.
+
+Then, in order of effort: set `permissions: contents: read` as the workflow default, separate install from publish, pin third-party actions by SHA, and add a lockfile-diff check. Egress restriction is worth it for self-hosted runners handling sensitive builds.
+
+None of these stop every attack. A malicious package that runs at import time, during tests, still executes code on your runner. But each control removes a path or shrinks what an attacker can reach, and together they turn an install-time compromise from "all our secrets" into "one failed job and an alert".
+
+## Sources
+
+- Veracode, report on the `@acitons/artifact` typosquatting package (November 2025)
+- Hackread and The Hacker News coverage of GitHub's red-team exercise framing
+- GitHub Blog, "Disrupting supply chain attacks on npm and GitHub Actions"

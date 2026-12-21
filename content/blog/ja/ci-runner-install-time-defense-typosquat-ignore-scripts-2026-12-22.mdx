@@ -1,0 +1,101 @@
+---
+title: "CI Runnerのインストール時防御：タイポスクワット事例から学ぶ"
+description: "GitHub Actions関連パッケージのタイポスクワットが、削除までに20万回超ダウンロードされました。CIでのnpm installに適用できるignore-scripts、Lockfile固定、最小権限Token、Egress制限を整理します。"
+date: "2026-12-22"
+status: "published"
+tags: ["Security", "CI/CD", "GitHub Actions", "npm", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "ci-runner-install-time-defense-typosquat-ignore-scripts-2026-12-22"
+---
+
+2025年11月、Veracodeは `@actions/artifact` の文字を入れ替えた `@acitons/artifact` というnpmパッケージを報告しました。Veracodeによると、ダウンロード数は20万6千回を超え、6つのバージョンにpost-installフックがあり、ペイロードはGitHub Actionsの環境変数を確認してから収集したデータを外部に送信していました。その後HackreadとThe Hacker Newsは、GitHubがこれらのパッケージを実際の攻撃ではなく社内Red Team演習の一部だと説明したと報じています。
+
+この事実は話の見え方を変えますが、教訓は変わりません。手法は安価で、ペイロードはCI Runner内でのみ動作し、20万回のインストールは、誰も意図して選んだわけではないパッケージを多くのPipelineが解決したことを示唆します。2026年を通じて同様のパターンは他のインシデントでも現れ、GitHubもnpmとActionsの既定値を厳しくしてきました。本記事では、自分たちで制御できる部分、つまりRunner上のインストール時に何が起きるかに絞って整理します。
+
+## なぜRunnerが狙われるのか
+
+CI Runnerは、攻撃者にとって条件が揃っています。インターネット上のコードを実行し、Registry Tokenやクラウドロール、`GITHUB_TOKEN` などの認証情報を持ち、挙動を見ている人が少ないためです。CI環境変数がある場合にだけ動くペイロードは、調査のためにノートPCへインストールした人の目にも無害に見えます。
+
+`npm install` 中の攻撃面はライフサイクルスクリプトです。`preinstall`、`install`、`postinstall` は、ジョブの権限で任意のコードを実行します。
+
+## 対策1：ライフサイクルスクリプトを既定で実行しない
+
+```bash
+npm ci --ignore-scripts
+```
+
+多くのプロジェクトで、スクリプトが必要なのはネイティブモジュールのビルドやテスト用ブラウザのダウンロードなど、ごく一部の依存だけです。すべてをスクリプト無効で実行し、信頼すると決めたものだけを再ビルドします。
+
+```bash
+npm ci --ignore-scripts
+npm rebuild esbuild sharp
+```
+
+リポジトリ全体には `.npmrc` で設定できます。
+
+```ini
+ignore-scripts=true
+```
+
+導入初期は一部が壊れます。ビルドの失敗によって、どのパッケージがインストールスクリプトに依存しているかがわかり、その一覧自体が有用です。pnpmなど他のパッケージマネージャーにはビルドスクリプト用の独自の許可リスト機構があります。`npm` のフラグがそのまま使えると仮定せず、利用中のツールのドキュメントを確認してください。
+
+## 対策2：Lockfileを正とする
+
+タイポスクワットが入り込むのは、誰かが名前を打ち間違えたとき、あるいはツールやAIアシスタントが誤った名前を提案したときです。次の2つの習慣で、その隙間のほとんどを塞げます。
+
+- CIでは `npm install` ではなく `npm ci` を使う。`package.json` とLockfileが食い違うと失敗し、Lockfileを書き換えません。
+- Lockfileの差分をレビューする。タイポ修正と称するPRに新しいトップレベル依存が入っていたら警戒信号です。小さなCIチェックで追加パッケージを列挙できます。
+
+```bash
+git diff origin/main -- package-lock.json \
+  | grep -E '^\+\s+"node_modules/' \
+  | sed -E 's/.*"node_modules\/(.*)".*/\1/'
+```
+
+粗い方法ですが、4,000行の差分に埋もれる新規パッケージ名をレビュアーの目の前に出せます。
+
+リポジトリでCoding Agentが依存を追加する場合は、同じレビューがより重要になります。モデルはもっともらしいが存在しないパッケージ名を提案することがあり、攻撃者はその名前を先に登録できます。
+
+## 対策3：盗む価値のあるものをジョブに持たせない
+
+悪意あるインストールスクリプトが動くと仮定して、何に到達できるかを考えます。
+
+- ワークフローの権限を明示し、最小にする。
+
+```yaml
+permissions:
+  contents: read
+```
+
+- Publish用Tokenをインストールのステップに渡さない。Secretは必要なステップにだけ渡し、インストールとPublishは別ジョブに分ける。
+- クラウドアクセスには、Secretに保存した長期キーではなく、短命なOIDC認証情報を使う。
+- 信頼できないPull Requestのコードのインストールを、Secretを持つジョブで実行しない。これはGitHubが安全な既定値で対処してきた `pull_request_target` 問題の核心です。
+
+## 対策4：Runnerが外部へ送れる先を絞る
+
+Red Teamのペイロードはデータを外部送信していました。RunnerがRegistry Mirror、Artifact Store、少数の許可ホストにしか到達できなければ、この送信は失敗します。Self-hostedのRunnerではネットワーク層で強制できます。GitHub-hostedのRunnerではEgress制御が難しいため、利用中のプランとツールで何が使えるかを確認してください。
+
+## 対策5：サードパーティActionをPinして検証する
+
+`uses:` の行にも同じ考え方が当てはまります。サードパーティのActionはTagではなく、完全なCommit SHAでPinします。Tagは付け替えられますが、SHAは付け替えられません。
+
+```yaml
+- uses: actions/checkout@<full-commit-sha>  # v-tag noted in comment
+```
+
+DependabotなどでPin済みSHAを更新し、差分を確認できます。
+
+## webhaniの推奨
+
+今週1つだけやるなら、CIのインストールを `npm ci --ignore-scripts` に切り替え、明示的な再ビルドリストを追加してください。工数は1時間程度で、壊れるときは明確に壊れ、インストール時マルウェアの最も一般的な実行経路を断てます。
+
+次に、工数の小さい順に、ワークフローの既定を `permissions: contents: read` にする、インストールとPublishを分離する、サードパーティActionをSHAでPinする、Lockfile差分チェックを追加する、です。機密性の高いビルドを扱うSelf-hosted Runnerでは、Egress制限も価値があります。
+
+これらですべての攻撃が止まるわけではありません。テスト中のimport時に動く悪意あるパッケージは、依然としてRunner上でコードを実行します。それでも、各対策は経路を減らすか攻撃者の到達範囲を狭め、組み合わせることで、インストール時の侵害を「Secretがすべて漏れる」から「ジョブが1つ失敗してアラートが出る」へと変えられます。
+
+## 参考情報
+
+- Veracode、`@acitons/artifact` タイポスクワットパッケージの報告（2025年11月）
+- GitHubのRed Team演習という位置づけを伝えたHackreadとThe Hacker Newsの報道
+- GitHub Blog「Disrupting supply chain attacks on npm and GitHub Actions」

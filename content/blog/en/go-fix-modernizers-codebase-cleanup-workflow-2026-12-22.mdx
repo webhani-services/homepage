@@ -1,0 +1,103 @@
+---
+title: "Using go fix Modernizers as a Routine Codebase Cleanup"
+description: "Go 1.26 rewrote go fix around a set of modernizers that update old idioms. How to run it safely on a real repository, review the diff, and keep it from becoming a one-off cleanup that never happens again."
+date: "2026-12-22"
+status: "published"
+tags: ["Go", "Developer Tooling", "Refactoring", "CI/CD", "Code Quality"]
+thumbnail: ""
+author: "webhani"
+slug: "go-fix-modernizers-codebase-cleanup-workflow-2026-12-22"
+---
+
+Go 1.26 was released on February 10, 2026. Among its notes is a change that is easy to skip over: the `go fix` command was rewritten and now ships a set of "modernizers", analyzers that find older code patterns and rewrite them to use newer language and library features.
+
+`go fix` used to be a niche tool for old API migrations. In its new form it is closer to a maintained codebase hygiene pass, which is useful if you have Go services that started on Go 1.16 and have been patched since. This post covers how we would adopt it on a real repository. We rely on the official release notes for behavior, so check `go help fix` on your installed toolchain for the exact flags and analyzer list, which can differ between releases.
+
+## What modernizers do
+
+A modernizer recognizes a pattern that has a better modern equivalent and offers a mechanical rewrite. Typical examples of the kind of change involved:
+
+```go
+// Before
+func Max(a, b int) int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+var cache map[string]interface{}
+
+for i := 0; i < len(items); i++ {
+    process(i)
+}
+
+// After
+func Max(a, b int) int { return max(a, b) }
+
+var cache map[string]any
+
+for i := range len(items) {
+    process(i)
+}
+```
+
+Each of these uses a feature that arrived in a specific Go version: `any` in 1.18, the built-in `min` and `max` in 1.21, range over integers in 1.22. Which rewrites apply depends on the `go` directive in your `go.mod`. A module declaring `go 1.20` will not be offered `max`, because the compiler would reject it. That coupling is what makes the tool safe to run: it does not suggest features your declared language version cannot compile.
+
+## A workflow that stays reviewable
+
+Do not run it across a large repository and commit the result as one change. The diff will be correct and unreadable.
+
+1. **Start clean.** Run on a branch with passing tests and no uncommitted changes, so any diff is attributable to the tool.
+2. **Preview first.** Look for a flag that prints the diff without writing files. Release notes and `go help fix` describe the available options. If your toolchain has one, use it; otherwise run the tool and inspect `git diff`.
+3. **One analyzer at a time, or one package at a time.** A PR titled "replace `interface{}` with `any`" is reviewable in minutes. A PR titled "modernize everything" is approved without being read.
+4. **Run the full test suite and the race detector.** The rewrites are meant to preserve behavior, but a mechanical tool is still software. Run `go vet ./...` and `go test -race ./...`.
+5. **Keep generated code out.** Files with a `// Code generated ... DO NOT EDIT.` header should be fixed at the generator, not by hand. Confirm how your toolchain treats them.
+
+A script for the repeated part:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+git diff --quiet || { echo "working tree not clean"; exit 1; }
+
+go fix ./...
+gofmt -l . && true
+go vet ./...
+go test -race ./...
+
+git --no-pager diff --stat
+```
+
+The `git diff --stat` at the end tells you how big the review will be before you open the PR.
+
+## Keeping it from becoming a one-off
+
+The value is not in running it once. Language versions move every six months, and every release adds idioms that the previous release lacked. A repository that was modernized in February is behind again by August.
+
+Two lightweight options:
+
+- **Scheduled job.** A monthly CI job runs `go fix ./...` on a fresh checkout and fails or opens an issue if the working tree is dirty afterward. That turns drift into a visible signal.
+- **After every Go upgrade.** Add a step to your Go version bump checklist: bump the toolchain, bump `go.mod`, run `go fix`, review, merge. The version bump is the moment new rewrites become available.
+
+If you choose the CI check, make it advisory first. A failing build on a new release because an analyzer was added is frustrating when nobody asked for it.
+
+## Where this is not enough
+
+- **It will not fix design problems.** Replacing a loop with a range-over-int does not make a function better. Modernizers handle syntax, not structure.
+- **It cannot know your intent.** Two code paths that look redundant may differ for a reason that is documented only in a commit message from 2019. Review each change in the context of the surrounding code.
+- **It depends on your `go.mod` being honest.** Teams sometimes leave `go 1.16` in a module that has been compiled with 1.25 for years. Bumping the directive is a decision with consequences for downstream consumers of a library, so treat it as its own change.
+
+## Our view
+
+For application services, we would run the modernizers once on each active repository, as a series of small PRs, and then schedule the check. The cost is a few hours per repository, and the benefit is that new engineers read code that matches current documentation instead of a mix of eight years of idioms.
+
+For libraries with external consumers, be more careful with the `go` directive: raising it is the step that forces your users to upgrade, and the modernizers' output is only as new as that line allows.
+
+Tools like this are most valuable when they are dull. A cleanup that runs every month and produces a three-line diff is better than a heroic refactor once a year.
+
+## Sources
+
+- Go Blog, "Go 1.26 is released" (February 10, 2026)
+- Go 1.26 Release Notes, go.dev/doc/go1.26

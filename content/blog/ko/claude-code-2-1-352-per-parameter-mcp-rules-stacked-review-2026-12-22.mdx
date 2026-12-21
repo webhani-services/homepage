@@ -1,0 +1,82 @@
+---
+title: "Claude Code 2.1.352: MCP Parameter 단위 Rule과 Stacked Branch Review"
+description: "Claude Code 2.1.352에 MCP Tool의 개별 Parameter에 대한 allow/deny Rule과 Stacked Branch용 Review 모드가 추가된 것으로 보고되었습니다. 도입 전 확인할 점과 2.1.353에서 수정된 macOS Sandbox 회귀를 정리합니다."
+date: "2026-12-22"
+status: "published"
+tags: ["Claude Code", "MCP", "AI Coding Assistant", "Code Review", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-2-1-352-per-parameter-mcp-rules-stacked-review-2026-12-22"
+---
+
+Claude Code 2.1.352가 12월 17일, 2.1.353이 12월 19일에 릴리스되었습니다. 2.1.352의 변경 사항 중 실제 Repository에서 Agent를 운영하는 팀에 의미가 큰 것은 MCP Tool 권한 Rule의 세분화와 Stacked Branch를 이해하는 Review 모드 두 가지입니다.
+
+출처에 대해 먼저 말씀드립니다. 아래 내용은 Release Tracker(ai-tldr.dev, havoptic.com)의 정보에 근거하며, 작성 시점에는 공식 Changelog를 확인하지 못했습니다. Managed settings를 변경하기 전에 반드시 공식 Release Note를 확인하시기 바랍니다.
+
+## MCP Parameter 단위 Rule
+
+지금까지 MCP Tool의 권한 Rule은 대체로 Tool 단위였습니다. `some_server.query`를 허용하거나 거부하는 수준입니다. Tracker 정보에 따르면 2.1.352부터는 하나의 Tool 호출에서 특정 Parameter에 대해 Rule을 작성할 수 있습니다. 조직용 `pluginRedirects` 설정도 함께 보고되었습니다.
+
+이 변경이 의미 있는 이유는 많은 MCP Tool이 "하나의 Tool에 입력 범위가 넓은" 구조이기 때문입니다. SQL 문자열을 받는 Database Tool, `environment`를 받는 Deploy Tool, `project`를 받는 Ticket Tool에서 위험은 Tool 이름이 아니라 Argument에 있습니다. Tool 단위 Rule로는 Tool 전체를 믿거나 금지하는 선택뿐이었습니다. Parameter 단위라면 "이 Deploy Tool은 `environment`가 `staging`일 때만 허용"이라고 표현할 수 있습니다.
+
+제3자 요약만으로 정확한 문법을 단정하기는 어렵기 때문에, 아래는 의도를 보여주는 Sketch이며 그대로 복사해 쓸 설정은 아닙니다.
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "mcp__deploy__trigger(environment=staging)"
+    ],
+    "deny": [
+      "mcp__deploy__trigger(environment=production)"
+    ]
+  }
+}
+```
+
+실제 Matching 문법은 권한 Documentation에서 확인하시고, 다음 항목을 검증하십시오.
+
+- **deny가 allow보다 우선하는가.** 버려도 되는 Tool로 직접 시험해 보고, 추측하지 않습니다.
+- **Parameter가 생략된 경우.** Agent가 `environment`를 생략했는데 Server의 기본값이 production이라면, `environment=staging`에만 매칭되는 Rule로는 보호되지 않을 수 있습니다. Server 측 기본값도 Threat Model에 포함해야 합니다.
+- **값 Matching 방식.** 완전 일치, glob, 정규식 중 무엇이냐에 따라 `Staging`, 앞뒤 공백, 별칭으로 우회될 가능성이 달라집니다.
+- **Fail mode.** 이름이 바뀐 Parameter를 참조하는 Rule이 안전한 쪽(deny)으로 동작하는지 확인합니다.
+
+Client 측 Rule은 방어의 한 겹일 뿐입니다. Client 설정은 수정될 수 있고, Project 설정으로 덮어써질 수 있으며, 동료의 환경에는 없을 수도 있습니다. 인가는 MCP Server 쪽에서도 반드시 수행해야 합니다.
+
+## Stacked Branch Review
+
+Stacked PR(A 위에 B, B 위에 C를 쌓는 방식)을 쓰는 팀에서는 자동 Review가 불편했습니다. C를 `main` 기준으로 Review하면 A와 B의 변경이 섞이고, Branch마다 따로 Review하면 이들을 잇는 Context가 사라집니다.
+
+이번 Release에서는 `/code-review`에 `--stack` 옵션이 추가되어, Branch와 그 아래에 쌓인 Branch를 함께 Review하고 Branch별로 결과를 묶어 준다고 보고되었습니다. `--comment`와 함께 쓰면 각 지적이 해당 Branch 자신의 Pull Request에 게시된다고 합니다.
+
+Stacked PR을 사용한다면 작은 PR 3~4개로 이루어진 실제 Stack에서 시험해 보고 두 가지를 확인하십시오.
+
+1. **지적의 귀속.** A의 코드에 대한 지적이 A의 PR에 달리는지, B와 C에도 중복으로 달리는지 확인합니다. 중복 Comment는 Noise가 되어 결국 읽히지 않습니다.
+2. **비용.** Stack 전체를 한 번에 Review하면 한 Branch만 Review할 때보다 Context를 더 많이 사용합니다. CI에 켜기 전에 현재 PR 단위 Flow와 Token 사용량을 비교하십시오.
+
+Branch를 쌓지 않는 팀에는 이 기능이 필요 없으며, 그래도 문제없습니다.
+
+## 알아 둘 2.1.353 수정 사항
+
+2.1.353에서는 2.1.352에서 생긴 회귀가 수정된 것으로 보고되었습니다. Managed settings의 Sandbox 값에 잘못된 값(기대한 Type과 다른 `false` 등)이 들어가면 Sandbox가 켜지고 macOS에서 모든 Network 접근이 차단되는 문제입니다. Managed settings를 배포하고 macOS Client가 있다면 이 부분을 확인하십시오.
+
+더 일반적인 교훈은 Managed settings가 어떻게 실패하느냐입니다. 잘못된 값은 조용히 동작을 바꾸지 않고 명확한 Error가 되어야 합니다. Managed settings를 쓰는 팀이 Claude Code를 업그레이드할 때는 다음을 권장합니다.
+
+- 전원에게 배포하기 전에 Pilot 그룹에서 Version을 1주일 고정합니다.
+- 간단한 Smoke Test를 준비합니다. Session 시작, 허용 명령 1개, 거부 명령 1개, MCP 호출 1개입니다.
+- Managed settings 파일을 CI에서 Schema 검증하여 Type 실수를 배포 전에 잡습니다.
+
+## webhani의 권장 사항
+
+- Environment, Project, Path를 Argument로 받는 MCP Tool에는 **Parameter 단위 Rule을 도입**합니다. production 값에 대한 deny부터 시작하십시오. deny 누락이 allow 누락보다 피해가 큽니다.
+- **Client 측 Rule은 다층 방어로 취급**하고, 인가 경계는 MCP Server에 둡니다.
+- **Stacked Review는 이미 Branch를 쌓고 있는 경우에만** 시험합니다.
+- Managed settings가 얽힌 업그레이드에서는 **Version 고정과 Smoke Test**를 수행합니다.
+
+Release Note는 빠르게 바뀌고 Tracker끼리 내용이 어긋나기도 합니다. 배포할 Version의 공식 Changelog를 읽는 데는 5분이면 충분하며, 의도와 다르게 동작하는 Policy를 Debug하는 것보다 훨씬 쌉니다.
+
+## 참고 자료
+
+- Claude Code 2.1.352 / 2.1.353 Havoptic Release 페이지
+- ai-tldr.dev의 Claude Code 2.1.352 Release 요약
+- Claude Code Documentation Changelog (code.claude.com)
