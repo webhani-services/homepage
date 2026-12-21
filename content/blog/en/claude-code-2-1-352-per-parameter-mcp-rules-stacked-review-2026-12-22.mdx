@@ -1,0 +1,82 @@
+---
+title: "Claude Code 2.1.352: Per-Parameter MCP Rules and Stacked-Branch Review"
+description: "Claude Code 2.1.352 reportedly adds allow/deny rules on individual MCP tool parameters and a stacked-branch review mode. What to adopt, what to verify, and the macOS sandbox regression fixed in 2.1.353."
+date: "2026-12-22"
+status: "published"
+tags: ["Claude Code", "MCP", "AI Coding Assistant", "Code Review", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-2-1-352-per-parameter-mcp-rules-stacked-review-2026-12-22"
+---
+
+Claude Code 2.1.352 shipped on December 17, followed by 2.1.353 on December 19. Two changes in 2.1.352 matter for teams that run the agent against real repositories: finer-grained permission rules for MCP tools, and a review mode that understands stacked branches.
+
+A caveat on sourcing: the details below come from release trackers (ai-tldr.dev and havoptic.com), not from the official changelog, which we could not retrieve at the time of writing. Check the official release notes before you change managed settings.
+
+## Per-parameter MCP rules
+
+Until now, permission rules for MCP tools were mostly at the tool level: allow `some_server.query` or deny it. According to the trackers, 2.1.352 lets a rule match on a single parameter of a tool call. A `pluginRedirects` setting for organizations is also reported.
+
+This matters because many MCP tools are one tool with a wide input space. A database tool that takes a `sql` string, a deploy tool that takes an `environment`, a ticketing tool that takes a `project`: the risk sits in the argument, not the tool name. With tool-level rules you either trust the whole tool or ban it. With parameter-level rules you can express "this deploy tool is fine when `environment` is `staging`".
+
+We would not rely on exact syntax from a third-party summary, so the following is a sketch of intent, not a copy-paste config:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "mcp__deploy__trigger(environment=staging)"
+    ],
+    "deny": [
+      "mcp__deploy__trigger(environment=production)"
+    ]
+  }
+}
+```
+
+Confirm the real matching syntax in the permissions documentation. Then work through these checks:
+
+- **Deny wins over allow?** Test it with a throwaway tool. Do not assume.
+- **Missing parameter.** If the agent omits `environment` and the server defaults to production, a rule that only matches `environment=staging` may not protect you. Server-side defaults are part of your threat model.
+- **Value matching.** Exact match, glob, or regex changes how easily a rule is bypassed with `Staging`, ` staging`, or an alias.
+- **Fail mode.** A rule referencing a renamed parameter should fail closed. Verify that it does.
+
+Rules in the client are one layer. The MCP server should still enforce authorization on its side, because client settings can be edited, overridden by project config, or absent on a colleague's machine.
+
+## Stacked-branch review
+
+Teams that use stacked pull requests, where branch C is built on B which is built on A, have had an awkward time with automated review. Reviewing C against `main` mixes the changes of A and B into the findings, and reviewing each branch separately loses the context that links them.
+
+The release is reported to add a `--stack` option to `/code-review` that reviews a branch together with the branches it sits on, grouped by branch. When combined with `--comment`, each finding goes to the pull request of the branch it belongs to.
+
+If your team stacks branches, try it on a real stack of three or four small PRs and look at two things:
+
+1. **Attribution.** Does a finding in A's code land on A's PR, or does it get repeated on B and C? Duplicated comments are noise that people learn to ignore.
+2. **Cost.** Reviewing a whole stack in one run uses more context than reviewing one branch. Compare token usage with your current per-PR flow before enabling it in CI.
+
+If your team does not stack branches, this feature does nothing for you, and that is fine.
+
+## The 2.1.353 fix you should know about
+
+Version 2.1.353 reportedly fixes a regression from 2.1.352: an invalid managed sandbox value, such as `false` where a different type was expected, turned the sandbox on and blocked all network access on macOS. If you distribute managed settings and run macOS clients, this is the one to check.
+
+The more general lesson is about how managed settings fail. A malformed value should produce a clear error, not a silent behavior change. When you roll out a new Claude Code version to a team:
+
+- Pin the version for a week on a pilot group before it reaches everyone.
+- Keep a short smoke test: start a session, run one allowed command, one denied command, and one MCP call.
+- Validate your managed settings file against the schema in CI, so a type mistake is caught before it ships.
+
+## Our recommendation
+
+- **Adopt parameter-level MCP rules** for any MCP server that exposes a tool with an environment, project, or path argument. Start with deny rules for production values, since a missed deny is worse than a missed allow.
+- **Treat client rules as defense in depth**, not the boundary. Keep authorization on the MCP server.
+- **Trial stacked review** only if you already stack branches.
+- **Pin and smoke-test** Claude Code upgrades when managed settings are involved.
+
+Release notes move quickly and trackers sometimes disagree with each other. Reading the official changelog for the exact version you deploy takes five minutes and is cheaper than debugging a policy that did not do what you thought it did.
+
+## Sources
+
+- Havoptic release pages for Claude Code 2.1.352 and 2.1.353
+- ai-tldr.dev release summary for Claude Code 2.1.352
+- Claude Code documentation changelog (code.claude.com)
