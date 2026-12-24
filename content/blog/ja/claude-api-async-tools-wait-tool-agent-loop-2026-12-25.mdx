@@ -1,0 +1,149 @@
+---
+title: "Claude API の async tools：長時間 tool を待たせない agent loop の組み方"
+description: "Messages API の async tools を使うと、時間のかかる tool の結果を後から返せます。running 状態、wait tool、実装時の落とし穴を Python の例で整理します。"
+date: "2026-12-25"
+status: "published"
+tags: ["Claude", "LLM", "AI Agent", "Python", "API"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-api-async-tools-wait-tool-agent-loop-2026-12-25"
+---
+
+Anthropic は12月9日、Messages API に async tools を追加しました。これまで `tool_use` には次の user message で必ず結果を返す必要があり、テストや build が5分かかれば会話全体が5分止まっていました。async tools では「実行中」とだけ返して会話を進め、本当の結果を後から渡せます。
+
+## 仕組み
+
+押さえる点は3つです。
+
+1. **tool 定義に async 用の flag はありません。** 通常の custom tool のままで、呼び出しごとに `status: "running"` を返すかどうかをアプリ側が決めます。
+2. **後続の結果は同じ `tool_use_id` で返します。** `status` を省略するか `completed` にすれば完了、`failed` はエラー終了です。
+3. **待つための `wait` tool があります。** `{"type": "wait_20261101", "name": "wait"}` を `tools` に入れると、他にやることがない Claude はこれを呼びます。
+
+beta header は不要です（Managed Agents 側の async tools は別扱いで beta です）。
+
+## 実装例
+
+test を background thread で実行する最小の loop です。
+
+```python
+import concurrent.futures as cf
+import subprocess
+
+import anthropic
+
+client = anthropic.Anthropic()
+pool = cf.ThreadPoolExecutor(max_workers=4)
+MAX_WAIT = 600
+PACKAGES = {"api", "web", "worker"}
+
+TOOLS = [
+    {
+        "name": "run_tests",
+        "description": "Run the test suite of one package. Takes minutes.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"package": {"type": "string", "enum": sorted(PACKAGES)}},
+            "required": ["package"],
+        },
+    },
+    {"type": "wait_20261101", "name": "wait", "max_wait_seconds": MAX_WAIT},
+]
+
+
+def run_tests(package: str) -> str:
+    if package not in PACKAGES:
+        raise ValueError(f"unknown package: {package}")
+    proc = subprocess.run(
+        ["npm", "test", "--workspace", package],
+        capture_output=True, text=True, timeout=900,
+    )
+    return f"exit={proc.returncode}\n{(proc.stdout + proc.stderr)[-4000:]}"
+
+
+def result(call_id: str, content: str, **extra) -> dict:
+    return {"type": "tool_result", "tool_use_id": call_id, "content": content, **extra}
+
+
+def collect(pending: dict, ids: set) -> list:
+    late = []
+    for call_id in [i for i in ids if pending[i].done()]:
+        future = pending.pop(call_id)
+        try:
+            late.append(result(call_id, future.result()))
+        except Exception as e:
+            late.append(result(call_id, f"{type(e).__name__}: {e}", is_error=True))
+    return late
+
+
+def agent(task: str, max_turns: int = 30):
+    messages = [{"role": "user", "content": task}]
+    pending: dict[str, cf.Future] = {}
+
+    for _ in range(max_turns):
+        res = client.messages.create(
+            model="claude-opus-5-6", max_tokens=4096,
+            tools=TOOLS, messages=messages,
+        )
+        if res.content:
+            messages.append({"role": "assistant", "content": res.content})
+        calls = [b for b in res.content if b.type == "tool_use"]
+        earlier = set(pending)
+
+        if not calls:
+            if not pending:
+                return res
+            cf.wait(pending.values(), timeout=MAX_WAIT, return_when=cf.FIRST_COMPLETED)
+            late = collect(pending, earlier)
+            if not late:
+                raise TimeoutError("background tools did not finish in time")
+            messages.append({"role": "user", "content": late})
+            continue
+
+        replies, wait_call = [], None
+        for call in calls:
+            if call.name == "run_tests":
+                pending[call.id] = pool.submit(run_tests, call.input["package"])
+                replies.append(result(call.id, "Started. Still running.", status="running"))
+            elif call.name == "wait":
+                wait_call = call
+            else:
+                replies.append(result(call.id, "unknown tool", is_error=True))
+
+        if wait_call and len(calls) == 1 and earlier:
+            limit = min(wait_call.input.get("timeout_seconds", MAX_WAIT), MAX_WAIT)
+            cf.wait([pending[i] for i in earlier], timeout=limit,
+                    return_when=cf.FIRST_COMPLETED)
+
+        late = collect(pending, earlier)
+        if wait_call:
+            if late:
+                note = "A result arrived."
+            elif pending:
+                note = "No news. The wait ended."
+            else:
+                note = "No call is running."
+            replies.append(result(wait_call.id, note))
+        messages.append({"role": "user", "content": replies + late})
+
+    raise RuntimeError("max turns exceeded")
+```
+
+## 落とし穴
+
+- **`end_turn` で終了しない。** 実行中の呼び出しが残っていても Claude はターンを終えることがあります。loop 側が結果を待って送る必要があります。
+- **timeout はアプリの責任です。** `max_wait_seconds` も `timeout_seconds` も API は強制しません。
+- **tool 定義を途中で消さない。** 呼び出し終了後も、履歴に該当の呼び出しがあるリクエストで定義を外すと400になります。`wait` tool も同様に残します。
+- **同じターンで開始した呼び出しの結果は、まだ返さない。** 1つの呼び出しへの2つの結果の間には、Claude の応答が必要です。上の `earlier` はそのためのものです。
+- **対象外がある。** server tools、MCP connector、bash や text editor などの Anthropic 定義 tool は async にできません。
+
+## webhani の見解
+
+この機能の価値は、速度そのものより「待ち時間に別の作業を進められる」点にあります。CI の実行、大きなデータの export、人の承認待ちなどが主な適用先です。数秒で終わる tool は同期のままで十分で、状態管理が増えるだけになります。
+
+一方、`pending` をメモリに持つ上の例は、プロセスが落ちると結果を失います。本番では job ID と `tool_use_id` の対応を database や queue に保存し、再起動後に再開できる形にしてください。副作用のある tool は、再実行に備えて idempotency key も必要です。
+
+まず、agent の trace から30秒以上かかる tool を洗い出し、1つだけ async 化して、完了までの総時間と token 消費を比較することをおすすめします。
+
+## 参考
+
+- [Async tools（Claude Platform Docs）](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools)

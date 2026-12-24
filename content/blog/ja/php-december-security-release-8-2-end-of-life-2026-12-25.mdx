@@ -1,0 +1,84 @@
+---
+title: "PHP 12月の security release と 8.2 の EOL：年内に確認したいこと"
+description: "PHP は12月17日に全サポート系列で15件の脆弱性を修正し、8.2 は12月31日にサポートを終了します。mod_php 利用環境の確認と移行の進め方を整理します。"
+date: "2026-12-25"
+status: "published"
+tags: ["PHP", "Security", "EOL", "Apache", "Web Development"]
+thumbnail: ""
+author: "webhani"
+slug: "php-december-security-release-8-2-end-of-life-2026-12-25"
+---
+
+PHP は12月17日、8.2.37、8.3.38、8.4.29、8.5.14、8.6.1 を公開し、15件の脆弱性を修正しました。うち5件が critical と評価されています。さらに、PHP 8.2 の security support は12月31日で終了します。残りは1週間を切っています。
+
+## まず確認すること
+
+critical の中でも影響を確認しやすいのが、Apache module（mod_php）の2件です。いずれも CVSS 4.0 で 9.2 です。
+
+| CVE | 条件 |
+| --- | --- |
+| CVE-2026-151113 | mod_php で、PHP を指すローカルの `ErrorDocument 400` や internal redirect がある |
+| CVE-2026-150630 | mod_php で、`virtual()` や SSI から PHP を include している |
+
+PHP-FPM 構成はこの2件の対象外です。ただし、同じ release には他の critical（OS command injection や SQL injection など）も含まれるため、SAPI に関係なく更新してください。
+
+```bash
+# version と Apache module の有無
+php -v
+apachectl -M 2>/dev/null | grep -i php
+
+# 条件に該当しそうな設定とコード
+grep -rniE '^\s*ErrorDocument\s+400' /etc/apache2 /etc/httpd 2>/dev/null
+grep -rnE '\bvirtual\s*\(|<!--#include' --include='*.php' --include='*.shtml' /var/www
+```
+
+`.htaccess` にも設定が書けるため、document root 配下も確認してください。上の grep に何も出ないことは、安全の証明ではありません。更新が唯一の確実な対応です。
+
+## distribution の package を使う場合
+
+Debian、Ubuntu、RHEL 系の package は、upstream の version 番号を変えずに修正を backport することがあります。`php -v` だけで判断せず、changelog を確認します。
+
+```bash
+# Debian / Ubuntu（package 名は環境に合わせてください）
+apt changelog php8.3 | grep -E 'CVE-2026-(151113|150630)'
+
+# RHEL 系
+rpm -q --changelog php | grep -E 'CVE-2026-(151113|150630)'
+```
+
+公式 Docker image の場合は、tag を固定して rebuild します。
+
+```dockerfile
+FROM php:8.4.29-fpm
+```
+
+## 8.2 からの移行
+
+2027年1月以降、8.2 には upstream の security fix が出ません。移行先は次のように考えると整理しやすいです。
+
+- **8.3**：security support は2027年末まで。1年後に再び移行が必要です。
+- **8.4**：active support は2026年末で終了し、security fix は2028年末まで続きます。
+- **8.5**：新規の移行先として、framework と拡張が対応していれば第一候補です。
+
+依存関係は、実際に upgrade する前に確認できます。
+
+```bash
+composer why-not php 8.5
+composer update --dry-run
+composer check-platform-reqs
+```
+
+`composer.json` の `config.platform.php` を固定している場合は、値を更新しないと古い version 前提で依存解決されます。CI には現行と移行先の両方の version を matrix で追加し、deprecation warning を log に出して潰していくのが現実的です。
+
+## webhani の見解
+
+受託や保守の現場では、「動いているサイト」の PHP version が把握されていないことが少なくありません。まず host、SAPI、version、担当者の一覧を作ることが、今回の対応にも次の release にも効きます。
+
+年末の限られた期間では、順番を分けることをおすすめします。先に現在の系列の patch release を適用し、8.2 からの移行は別の作業として計画してください。security patch と major な移行を同時に行うと、問題が起きたときの切り分けと rollback が難しくなります。
+
+8.2 を年内に移行できない場合は、distribution が独自に保守する package や延長サポートの有無と期限を確認し、移行完了日を決めて記録してください。期限のない例外は、そのまま放置されがちです。
+
+## 参考
+
+- [PHP 8 ChangeLog](https://www.php.net/ChangeLog-8.php)
+- [PHP: Supported Versions](https://www.php.net/supported-versions.php)

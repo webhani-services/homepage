@@ -1,0 +1,149 @@
+---
+title: "Claude API Async Tools: Building an Agent Loop That Doesn't Block"
+description: "Async tools in the Messages API let you return a slow tool's result later. How the running status and wait tool work, with a Python loop and the traps to avoid."
+date: "2026-12-25"
+status: "published"
+tags: ["Claude", "LLM", "AI Agent", "Python", "API"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-api-async-tools-wait-tool-agent-loop-2026-12-25"
+---
+
+Anthropic added async tools to the Messages API on December 9. Until now, every `tool_use` needed its answer in the very next user message, so a five-minute test run froze the conversation for five minutes. You can now reply "still running", let Claude carry on, and deliver the real result later.
+
+## How it works
+
+Three things matter.
+
+1. **There is no async flag on a tool.** It stays an ordinary custom tool. Your application decides per call whether to answer with `status: "running"`.
+2. **Later results reuse the same `tool_use_id`.** Omit `status` or set `completed` to close the call; `failed` closes it as an error.
+3. **A `wait` tool covers idle time.** Add `{"type": "wait_20261101", "name": "wait"}` to `tools`, and Claude calls it when it has nothing else to do.
+
+The Messages API feature needs no beta header. The async option for Managed Agents is a separate beta.
+
+## A minimal implementation
+
+This loop runs tests on background threads.
+
+```python
+import concurrent.futures as cf
+import subprocess
+
+import anthropic
+
+client = anthropic.Anthropic()
+pool = cf.ThreadPoolExecutor(max_workers=4)
+MAX_WAIT = 600
+PACKAGES = {"api", "web", "worker"}
+
+TOOLS = [
+    {
+        "name": "run_tests",
+        "description": "Run the test suite of one package. Takes minutes.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"package": {"type": "string", "enum": sorted(PACKAGES)}},
+            "required": ["package"],
+        },
+    },
+    {"type": "wait_20261101", "name": "wait", "max_wait_seconds": MAX_WAIT},
+]
+
+
+def run_tests(package: str) -> str:
+    if package not in PACKAGES:
+        raise ValueError(f"unknown package: {package}")
+    proc = subprocess.run(
+        ["npm", "test", "--workspace", package],
+        capture_output=True, text=True, timeout=900,
+    )
+    return f"exit={proc.returncode}\n{(proc.stdout + proc.stderr)[-4000:]}"
+
+
+def result(call_id: str, content: str, **extra) -> dict:
+    return {"type": "tool_result", "tool_use_id": call_id, "content": content, **extra}
+
+
+def collect(pending: dict, ids: set) -> list:
+    late = []
+    for call_id in [i for i in ids if pending[i].done()]:
+        future = pending.pop(call_id)
+        try:
+            late.append(result(call_id, future.result()))
+        except Exception as e:
+            late.append(result(call_id, f"{type(e).__name__}: {e}", is_error=True))
+    return late
+
+
+def agent(task: str, max_turns: int = 30):
+    messages = [{"role": "user", "content": task}]
+    pending: dict[str, cf.Future] = {}
+
+    for _ in range(max_turns):
+        res = client.messages.create(
+            model="claude-opus-5-6", max_tokens=4096,
+            tools=TOOLS, messages=messages,
+        )
+        if res.content:
+            messages.append({"role": "assistant", "content": res.content})
+        calls = [b for b in res.content if b.type == "tool_use"]
+        earlier = set(pending)
+
+        if not calls:
+            if not pending:
+                return res
+            cf.wait(pending.values(), timeout=MAX_WAIT, return_when=cf.FIRST_COMPLETED)
+            late = collect(pending, earlier)
+            if not late:
+                raise TimeoutError("background tools did not finish in time")
+            messages.append({"role": "user", "content": late})
+            continue
+
+        replies, wait_call = [], None
+        for call in calls:
+            if call.name == "run_tests":
+                pending[call.id] = pool.submit(run_tests, call.input["package"])
+                replies.append(result(call.id, "Started. Still running.", status="running"))
+            elif call.name == "wait":
+                wait_call = call
+            else:
+                replies.append(result(call.id, "unknown tool", is_error=True))
+
+        if wait_call and len(calls) == 1 and earlier:
+            limit = min(wait_call.input.get("timeout_seconds", MAX_WAIT), MAX_WAIT)
+            cf.wait([pending[i] for i in earlier], timeout=limit,
+                    return_when=cf.FIRST_COMPLETED)
+
+        late = collect(pending, earlier)
+        if wait_call:
+            if late:
+                note = "A result arrived."
+            elif pending:
+                note = "No news. The wait ended."
+            else:
+                note = "No call is running."
+            replies.append(result(wait_call.id, note))
+        messages.append({"role": "user", "content": replies + late})
+
+    raise RuntimeError("max turns exceeded")
+```
+
+## Traps
+
+- **Don't stop on `end_turn`.** Claude can finish its turn while a call is still running. The loop has to wait and send the result.
+- **Timeouts are yours to enforce.** The API enforces neither `max_wait_seconds` nor `timeout_seconds`.
+- **Keep tool definitions in place.** Removing a tool after its call ends, while the call is still in history, returns a 400. Keep the `wait` tool too.
+- **Don't send a final result for a call you started this turn.** Two results for one call need a response from Claude between them. That is what `earlier` is for.
+- **Some calls can't be async.** Server tools, MCP connector tools, and Anthropic-defined client tools such as bash and the text editor are excluded.
+
+## Our take
+
+The gain is not raw speed but the ability to do other work during a wait. CI runs, large exports, and human approvals are the natural fits. A tool that finishes in two seconds should stay synchronous; async only adds state to manage.
+
+The example above keeps `pending` in memory, so a crashed process loses every result. In production, persist the mapping between job ID and `tool_use_id` in a database or queue so the loop can resume. Tools with side effects also need an idempotency key in case they run twice.
+
+A good first step: find the tools in your agent traces that take more than 30 seconds, convert one, and compare end-to-end time and token usage before going further.
+
+## Reference
+
+- [Async tools (Claude Platform Docs)](https://platform.claude.com/docs/en/agents-and-tools/tool-use/async-tools)

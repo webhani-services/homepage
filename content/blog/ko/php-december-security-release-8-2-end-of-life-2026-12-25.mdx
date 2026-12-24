@@ -1,0 +1,84 @@
+---
+title: "PHP 12월 security release와 8.2 EOL: 올해 안에 확인할 것"
+description: "PHP는 12월 17일 지원 중인 계열에서 15건의 취약점을 수정했고, 8.2 지원은 12월 31일에 끝납니다. mod_php 영향 확인과 migration 진행 방법을 정리합니다."
+date: "2026-12-25"
+status: "published"
+tags: ["PHP", "Security", "EOL", "Apache", "Web Development"]
+thumbnail: ""
+author: "webhani"
+slug: "php-december-security-release-8-2-end-of-life-2026-12-25"
+---
+
+PHP는 12월 17일 8.2.37, 8.3.38, 8.4.29, 8.5.14, 8.6.1을 배포해 15건의 취약점을 수정했으며, 이 중 5건이 critical 등급입니다. 이와 별개로 PHP 8.2의 security support는 12월 31일에 종료됩니다. 남은 기간은 일주일이 채 되지 않습니다.
+
+## 먼저 확인할 것
+
+critical 중 두 건은 Apache module(mod_php) 문제로, 발생 조건을 점검할 수 있습니다. 둘 다 CVSS 4.0 기준 9.2입니다.
+
+| CVE | 조건 |
+| --- | --- |
+| CVE-2026-151113 | mod_php에서 PHP를 가리키는 로컬 `ErrorDocument 400`이나 internal redirect 사용 |
+| CVE-2026-150630 | mod_php에서 `virtual()` 또는 SSI로 PHP를 include |
+
+PHP-FPM 구성은 이 두 건의 대상이 아닙니다. 다만 같은 release에 OS command injection, SQL injection 등 다른 critical 수정도 포함되어 있으므로 SAPI와 관계없이 update해야 합니다.
+
+```bash
+# version과 Apache module 적재 여부
+php -v
+apachectl -M 2>/dev/null | grep -i php
+
+# 조건에 해당할 수 있는 설정과 코드
+grep -rniE '^\s*ErrorDocument\s+400' /etc/apache2 /etc/httpd 2>/dev/null
+grep -rnE '\bvirtual\s*\(|<!--#include' --include='*.php' --include='*.shtml' /var/www
+```
+
+`.htaccess`에도 같은 설정을 넣을 수 있으므로 document root 하위도 확인합니다. grep 결과가 비어 있다고 안전이 증명되는 것은 아닙니다. 확실한 대응은 update입니다.
+
+## 배포판 package를 사용하는 경우
+
+Debian, Ubuntu, RHEL 계열 package는 upstream version 번호를 그대로 두고 수정만 backport하는 경우가 많습니다. `php -v`만으로 판단하지 말고 changelog를 확인합니다.
+
+```bash
+# Debian / Ubuntu (package 이름은 환경에 맞게 변경)
+apt changelog php8.3 | grep -E 'CVE-2026-(151113|150630)'
+
+# RHEL 계열
+rpm -q --changelog php | grep -E 'CVE-2026-(151113|150630)'
+```
+
+공식 Docker image를 쓴다면 patch tag를 고정하고 다시 Build합니다.
+
+```dockerfile
+FROM php:8.4.29-fpm
+```
+
+## 8.2에서 이전하기
+
+2027년 1월부터 8.2에는 upstream security fix가 제공되지 않습니다. 이전 대상은 다음과 같이 비교할 수 있습니다.
+
+- **8.3**: security support가 2027년 말까지이므로 1년 안에 다시 이전해야 합니다.
+- **8.4**: active support는 2026년 말에 끝나고, security fix는 2028년 말까지 이어집니다.
+- **8.5**: Framework와 확장 module이 지원한다면 우선 검토할 대상입니다.
+
+Server를 건드리기 전에 의존성부터 확인할 수 있습니다.
+
+```bash
+composer why-not php 8.5
+composer update --dry-run
+composer check-platform-reqs
+```
+
+`composer.json`에서 `config.platform.php`를 고정했다면 값을 바꿔야 합니다. 그렇지 않으면 이전 version 기준으로 의존성이 계속 해석됩니다. 이후 CI matrix에 현재 version과 대상 version을 함께 추가하고, deprecation warning을 log로 남겨 하나씩 해결합니다.
+
+## webhani의 관점
+
+유지보수 현장에서는 운영 중인 사이트의 PHP version을 아무도 정확히 모르는 경우가 적지 않습니다. host, SAPI, version, 담당자를 정리한 목록 하나가 이번 대응뿐 아니라 이후 release에도 도움이 됩니다.
+
+연말의 짧은 기간에는 작업을 나누기를 권합니다. 현재 계열의 patch release를 먼저 적용하고, 8.2 migration은 별도 작업으로 계획하십시오. security patch와 version 전환을 한 번에 진행하면 문제의 원인 파악과 rollback이 어려워집니다.
+
+8.2를 올해 안에 옮기지 못한다면 배포판이나 연장 지원 업체가 언제까지 유지하는지 확인하고, migration 완료 일자를 정해 기록해 두십시오. 기한 없는 예외는 그대로 굳어지기 쉽습니다.
+
+## 참고
+
+- [PHP 8 ChangeLog](https://www.php.net/ChangeLog-8.php)
+- [PHP: Supported Versions](https://www.php.net/supported-versions.php)
