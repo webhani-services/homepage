@@ -1,0 +1,104 @@
+---
+title: "PHP's December Security Release and 8.2 End of Life: What to Check This Year"
+description: "PHP fixed 15 vulnerabilities across supported branches on December 17, and 8.2 support ends on December 31. How to check mod_php exposure and plan the migration."
+date: "2026-12-25"
+status: "published"
+tags: ["PHP", "Security", "EOL", "Apache", "Web Development"]
+thumbnail: ""
+author: "webhani"
+slug: "php-december-security-release-8-2-end-of-life-2026-12-25"
+---
+
+On December 17, PHP released 8.2.37, 8.3.38, 8.4.29, 8.5.14, and 8.6.1, fixing 15 vulnerabilities, five of them rated critical. Separately, security support for PHP 8.2 ends on December 31. That leaves less than a week.
+
+## Check this first
+
+Two of the critical issues are in the Apache module (mod_php) and have conditions you can look for. Both score 9.2 on CVSS 4.0.
+
+| CVE | Condition |
+| --- | --- |
+| CVE-2026-151113 | mod_php with a local PHP `ErrorDocument 400` or an internal redirect |
+| CVE-2026-150630 | mod_php including PHP through `virtual()` or SSI |
+
+PHP-FPM setups are not affected by these two. The same release includes other critical fixes, including OS command injection and SQL injection, so update regardless of SAPI.
+
+```bash
+# Version and whether the Apache module is loaded
+php -v
+apachectl -M 2>/dev/null | grep -i php
+
+# Configuration and code that may match the conditions
+grep -rniE '^\s*ErrorDocument\s+400' /etc/apache2 /etc/httpd 2>/dev/null
+grep -rnE '\bvirtual\s*\(|<!--#include' --include='*.php' --include='*.shtml' /var/www
+```
+
+`.htaccess` files can carry the same directives, so search your document roots too. Empty grep output does not prove you are safe. Updating is the reliable fix.
+
+## If you use distribution packages
+
+Debian, Ubuntu, and RHEL-family packages often backport fixes without changing the upstream version number. Don't rely on `php -v` alone; read the package changelog.
+
+```bash
+# Debian / Ubuntu (adjust the package name)
+apt changelog php8.3 | grep -E 'CVE-2026-(151113|150630)'
+
+# RHEL family
+rpm -q --changelog php | grep -E 'CVE-2026-(151113|150630)'
+```
+
+With the official Docker images, pin the patch tag and rebuild.
+
+```dockerfile
+FROM php:8.4.29-fpm
+```
+
+## Moving off 8.2
+
+From January 2027, 8.2 receives no upstream security fixes. The targets compare like this.
+
+- **8.3**: security support until the end of 2027, so you will migrate again within a year.
+- **8.4**: active support ends with 2026; security fixes continue until the end of 2028.
+- **8.5**: the first choice if your framework and extensions support it.
+
+You can check dependencies before touching a server.
+
+```bash
+composer why-not php 8.5
+composer update --dry-run
+composer check-platform-reqs
+```
+
+If `composer.json` pins `config.platform.php`, update it, or dependencies will keep resolving for the old version. Then add both the current and target versions to your CI matrix, log deprecation warnings, and work through them.
+
+## Rolling out safely
+
+### Verify the running process
+
+Installing a package does not guarantee the old code has left memory. Restart or reload Apache or PHP-FPM, then check the version from the web runtime, not only the command line. The CLI and the web SAPI can come from different installations on the same host. A temporary script that prints `PHP_VERSION` and `PHP_SAPI`, restricted to your own IP and removed right after, settles the question.
+
+In container environments, rebuild the image and replace the containers. Restarting an existing container keeps the old binary.
+
+### Smoke test what the release touches
+
+A patch release should not change behavior, but a short check costs little. Exercise login, database reads and writes with non-ASCII text, file uploads, custom error pages, and scheduled jobs. Cron jobs deserve attention because they often run a different PHP binary that nobody updated.
+
+### Decide the rollback in advance
+
+Write down the previous image tag or package version before you deploy. For the patch release, rolling back reopens the vulnerabilities, so treat it as a short stopgap with a date to retry. For the 8.2 migration, keep database changes out of the same release so the old runtime can still serve the application if you need to switch back.
+
+### Tell the customer what was done
+
+For managed sites, a short note with the previous version, the new version, the date, and anything left open prevents confusion later. It also turns the remaining 8.2 hosts into an explicit decision that someone has accepted.
+
+## Our take
+
+In maintenance work, it is common to find a running site whose PHP version nobody can state. A simple list of host, SAPI, version, and owner pays off now and at every later release.
+
+With so little of the year left, we would split the work. Apply the patch release on your current branch first, and schedule the 8.2 migration as a separate change. Combining a security patch with a version jump makes failures harder to diagnose and rollback harder to perform.
+
+If 8.2 has to stay past December 31, confirm whether your distribution or an extended support provider maintains it and for how long, then record a completion date for the migration. Exceptions without a deadline tend to become permanent.
+
+## References
+
+- [PHP 8 ChangeLog](https://www.php.net/ChangeLog-8.php)
+- [PHP: Supported Versions](https://www.php.net/supported-versions.php)
