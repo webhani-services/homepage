@@ -1,0 +1,128 @@
+---
+title: "Before You Upgrade to Ruby 4.1.0: Compatibility First, Then ZJIT"
+description: "Ruby 4.1.0 shipped on December 25 with a production-ready ZJIT. The breaking changes to fix first, and how to compare it against YJIT."
+date: "2026-12-27"
+status: "published"
+tags: ["Ruby", "Rails", "ZJIT", "Upgrade", "Performance"]
+thumbnail: ""
+author: "webhani"
+slug: "ruby-4-1-0-zjit-upgrade-compatibility-checklist-2026-12-27"
+---
+
+Ruby 4.1.0 was released on December 25. The headline changes are a ZJIT declared ready for production and a default GC that now runs per Ractor. Your first task in an upgrade is still compatibility, not speed.
+
+## Changes to fix first
+
+| Change | Effect |
+| --- | --- |
+| `Symbol#to_s` returns a frozen string | Mutating the result raises `FrozenError` |
+| All `Regexp` instances are frozen | Adding instance variables or singleton methods fails |
+| `ObjectSpace._id2ref` removed | Callers need a rewrite |
+| `to_set` (`Set`, `Range`, `Enumerable`) no longer accepts arguments | Calls that pass them fail |
+| `prism`, `tsort`, `win32-registry` are now bundled gems | Add them to your `Gemfile` under Bundler |
+| `net-ftp`, `net-pop` no longer bundled | Install the gems if you use them |
+
+`Symbol#to_s` is the one you are most likely to hit.
+
+```ruby
+# FrozenError on 4.1
+key = :status.to_s
+key << "_count"
+
+# Fix: build a new string
+key = "#{:status}_count"
+# or dup if you need to mutate it later
+key = :status.to_s.dup
+```
+
+Grep won't catch mutation through an intermediate variable. Running your tests on 4.1 is the reliable check, and errors may come from dependencies rather than your own code.
+
+```bash
+grep -rnE '_id2ref|to_s *<<|to_set\(' app lib config spec test
+grep -rnE "require ['\"](prism|tsort|win32/registry|net/ftp|net/pop)" app lib config bin
+```
+
+Declare the gems explicitly, and only the ones you use.
+
+```ruby
+# Gemfile
+gem "prism"
+gem "tsort"
+gem "net-ftp"
+gem "net-pop"
+gem "win32-registry", platforms: :windows
+```
+
+## Run both versions in CI
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["4.0", "4.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - run: bin/rails test
+```
+
+Gems whose native extensions fail to build will show up at `bundle install`.
+
+## Trying ZJIT
+
+Enable ZJIT with `--zjit` instead of `--yjit`. Building it requires Rust 1.85.0 or later, on macOS, Linux, or BSD for x86-64 and arm64. If your Docker image compiles Ruby from source without Rust, ZJIT won't be included.
+
+For Rails, the guidance is to turn off the built-in YJIT switch and enable ZJIT from an initializer, so less boot-only code gets compiled.
+
+```ruby
+# config/application.rb
+config.yjit = false
+```
+
+```ruby
+# config/initializers/jit.rb
+if ENV["USE_ZJIT"] == "1" && defined?(RubyVM::ZJIT.enable)
+  RubyVM::ZJIT.enable
+elsif defined?(RubyVM::YJIT.enable)
+  RubyVM::YJIT.enable
+end
+```
+
+An environment variable lets you compare and roll back without a code change. After boot, confirm the intended JIT is running with `RubyVM::ZJIT.enabled?`.
+
+## Measure on your own application
+
+Reported release benchmarks show ZJIT ahead of YJIT on 30 of 49 benchmarks, excluding microbenchmarks, but about 3% slower on average across the 16 closest to real applications. "Production ready" does not mean "faster than YJIT."
+
+Compare:
+
+- p50, p95, and p99 latency
+- RSS per worker
+- CPU utilization
+- Warm-up time, meaning latency right after a deploy
+
+The practical approach is to run a YJIT host and a ZJIT host side by side, on the same instance type and traffic share, for several days. A short load test tends to misjudge both warm-up and memory growth.
+
+A 16% memory reduction over 4.0 on railsbench has also been reported. Your numbers will differ, so lower container memory limits only after measuring.
+
+## Our take
+
+For client and maintenance projects, we recommend two steps:
+
+1. Upgrade to Ruby 4.1.0 and stay on YJIT
+2. Once stable, compare ZJIT on a subset of hosts
+
+Changing the interpreter version and the JIT together makes regressions harder to attribute. There is also no need to rush a `.0` release into a critical system. Add it to CI now, and schedule production once your dependencies support it.
+
+Per-Ractor GC is a welcome improvement, but Ractor is still considered experimental. It is not yet a reason to change the design of a typical Rails application running on Puma and Sidekiq.
+
+## References
+
+- [Ruby 4.1.0 Released](https://www.ruby-lang.org/en/news/2026/12/25/ruby-4-1-0-released/)
+- [Ruby NEWS](https://docs.ruby-lang.org/en/master/NEWS_md.html)

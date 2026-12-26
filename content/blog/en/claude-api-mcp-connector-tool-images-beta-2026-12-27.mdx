@@ -1,0 +1,125 @@
+---
+title: "Tool Images in the Claude API MCP Connector: The Beta Header and Its Limits"
+description: "Claude can now receive images returned by MCP tools. How to enable it, when images are still dropped, and how to treat them as untrusted input."
+date: "2026-12-27"
+status: "published"
+tags: ["Claude", "MCP", "AI Agents", "API", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-api-mcp-connector-tool-images-beta-2026-12-27"
+---
+
+On December 18, the Claude API added a beta that lets Claude receive images returned by tools through the MCP connector. Under the earlier headers, an image was replaced with a text block. If your MCP servers return dashboard charts or screenshots, your agent can now work from what they show.
+
+## Enabling it
+
+You need the `mcp-client-2026-11-21` beta header. Combining it with another `mcp-client` header returns a 400 error, so replace your existing one instead of adding to it.
+
+```python
+import anthropic
+
+client = anthropic.Anthropic()
+
+messages = [{"role": "user", "content": "Render this week's error rate panel and point out anything unusual."}]
+
+response = client.beta.messages.create(
+    model="claude-sonnet-5-6",
+    max_tokens=4096,
+    betas=["mcp-client-2026-11-21"],
+    mcp_servers=[
+        {
+            "type": "url",
+            "url": "https://mcp.example.com/mcp",
+            "name": "dashboards",
+            "authorization_token": "YOUR_TOKEN",
+        }
+    ],
+    tools=[
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "dashboards",
+            "default_config": {"enabled": False},
+            "configs": {"render_panel": {"enabled": True}},
+        }
+    ],
+    messages=messages,
+)
+```
+
+`default_config` disables every tool and `configs` turns on the one you need. We recommend this allowlist shape whether or not images are involved.
+
+Keep server names to ASCII letters, digits, hyphens, and underscores. Opus 5.6 and Sonnet 5.6 validate them and return `mcp_server_name_invalid` otherwise.
+
+## Check that the image actually arrived
+
+Images appear as `image` blocks inside the `content` of an `mcp_tool_result`. They can be omitted for several reasons, so don't assume one is there.
+
+```python
+data = response.model_dump()
+
+for block in data["content"]:
+    if block["type"] != "mcp_tool_result":
+        continue
+    parts = block["content"] if isinstance(block["content"], list) else []
+    images = sum(1 for p in parts if p["type"] == "image")
+    print(block["tool_use_id"], "error=", block["is_error"], "images=", images)
+```
+
+Logging this count lets you tell "the agent misread the chart" apart from "the agent never saw the chart."
+
+To continue the conversation, send the assistant message back unchanged and keep the same beta header.
+
+```python
+messages.append({"role": "assistant", "content": response.content})
+messages.append({"role": "user", "content": "When was the peak?"})
+```
+
+If your history compaction strips image blocks to save space, revisit it. Code that edits earlier messages is a known source of breakage on Opus 5.6 and Sonnet 5.6.
+
+## When images are omitted
+
+The documentation says images are left out when:
+
+- The `mcp-client-2026-11-21` header is missing
+- The tool reported an error
+- The model is Claude 4.7 or earlier
+- You use an Azure-hosted Microsoft Foundry deployment
+
+They may also be left out when:
+
+- The image is animated, very small, or in an unsupported format (JPEG, PNG, GIF, and WebP are supported)
+- Images are too large or too numerous
+- The tool result arrives after a fallback model has taken over
+- Tool result clearing is enabled
+- The organization uses zero data retention, customer-managed encryption keys, or Access Transparency
+
+The last item matters for enterprise work. A feature can behave correctly in your development account and deliver no images in the client's production organization. Test with the same organization settings you will run in. Also note that the MCP connector itself is not eligible for zero data retention, which is worth confirming before you design around it.
+
+## Treat images as untrusted input
+
+Images reach Claude before your code can inspect them. Text rendered inside an image can be used for prompt injection.
+
+- Connect only to MCP servers whose operator you know
+- Be careful with tools that screenshot user-generated content, such as support tickets or forums
+- Don't give an image-reading agent delete or send tools in the same request
+- Require human approval for irreversible actions
+
+Filtering you apply to text tool results does not carry over to images fetched through the connector. If inspection is mandatory, run the tool from your own MCP client, check the image, then pass it to the model.
+
+## Our take
+
+Good candidates are reviewing monitoring charts, spotting broken UI layouts, and checking the layout of generated reports. If the underlying numbers are available through an API, returning JSON is still more precise and its cost is easier to predict. Use images when the visual appearance is the information.
+
+A sensible rollout order:
+
+1. Allowlist a single read-only tool and try it
+2. Log image counts and token usage
+3. Provide a fallback for omitted images, such as the values as text
+4. Since this is beta, keep the header and response handling in one place
+
+Having your tool return a short text summary alongside each image keeps the agent working even when the image is dropped.
+
+## References
+
+- [MCP connector (Claude Docs)](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)
+- [Claude Platform release notes](https://platform.claude.com/docs/en/release-notes/overview)
