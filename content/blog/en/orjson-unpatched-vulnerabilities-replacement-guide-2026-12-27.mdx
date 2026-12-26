@@ -1,0 +1,133 @@
+---
+title: "Unpatched orjson Vulnerabilities: Finding Exposure and Replacing It Safely"
+description: "The orjson Python library has disclosed flaws with no upstream fix. How to find it in your dependencies, choose a replacement, and handle behavior gaps."
+date: "2026-12-27"
+status: "published"
+tags: ["Python", "Security", "orjson", "Dependencies", "FastAPI"]
+thumbnail: ""
+author: "webhani"
+slug: "orjson-unpatched-vulnerabilities-replacement-guide-2026-12-27"
+---
+
+On December 10, Trail of Bits and OpenAI disclosed unpatched vulnerabilities in orjson. Impacts include crashes, data leaking across requests, forged JWTs, and arbitrary code execution. According to the coverage we checked, the latest release, 3.13.0, is affected and no fixed version exists. Upgrading is not an option this time.
+
+## The main issues
+
+| CVE | Where | Problem |
+| --- | --- | --- |
+| CVE-2026-111182 | `loads()` | Hash collision in the key cache can substitute keys |
+| CVE-2026-111186 | `dumps()` (3.12.0 and 3.13.0) | Heap buffer overflow |
+| CVE-2026-111189 | `loads()` | Use-after-free on a released `memoryview` |
+| CVE-2026-120506 | `dumps()` (compact serializer) | Out-of-bounds write |
+
+Sources differ on CVE numbering and version ranges, so check the CVE records and the Trail of Bits disclosure before making decisions. Downgrading is not recommended.
+
+## Find out whether you ship it
+
+Even if it isn't a direct dependency, it often arrives through API frameworks and LLM SDKs.
+
+```bash
+pip show orjson                 # check the Required-by field
+uv tree --frozen --invert --package orjson
+pipdeptree --reverse --packages orjson
+```
+
+Check the repository and the images actually running.
+
+```bash
+docker run --rm your-image:tag pip show orjson
+```
+
+Don't rely on a clean scanner report alone. Tools and vulnerability databases handle advisories without a fixed version differently.
+
+## Prioritize
+
+1. Services calling `loads()` on external JSON, such as public APIs and webhook receivers
+2. Services calling `dumps()` on externally sourced data
+3. Processes handling credentials or JWTs
+4. Batch jobs that only touch trusted internal data
+
+## Choose a replacement
+
+- **Standard library `json`**: no new dependency, and enough for most uses
+- **`pydantic_core` or `jiter`**: options for parsing paths where speed matters
+- **meteorjson**: a temporary fork from Trail of Bits that keeps the orjson 3.13 API, with security fixes committed through May 31, 2027
+
+meteorjson is the smallest migration, but it has an end date. If you adopt it, follow its README for installation and file a task for the next move before the deadline.
+
+## Moving to `json`: the behavior gaps
+
+Swapping the import is not enough. Put the differences in a thin wrapper.
+
+```python
+# jsonio.py
+import dataclasses
+import json
+from datetime import date, datetime
+from typing import Any
+from uuid import UUID
+
+
+def _default(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    raise TypeError(f"Type is not JSON serializable: {type(value).__name__}")
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {name}")
+
+
+def dumps(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        default=_default,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def loads(data: str | bytes | bytearray) -> Any:
+    return json.loads(data, parse_constant=_reject_constant)
+```
+
+The differences that matter:
+
+| Behavior | orjson | Wrapper above |
+| --- | --- | --- |
+| Return type | `bytes` | Kept as `bytes` |
+| Serializing `NaN`, `Infinity` | `null` | `ValueError` |
+| Integers beyond 64 bits | Error | Accepted |
+| `memoryview` input | Supported | Not supported |
+| `OPT_*` options | Available | Implement as needed |
+
+If you use NumPy types, `Enum`, or non-string keys, cover them with tests. Pay particular attention to signatures or hashes computed over serialized bytes: a one-byte difference breaks verification.
+
+If FastAPI is configured with `ORJSONResponse`, change that too.
+
+```python
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+app = FastAPI(default_response_class=JSONResponse)
+```
+
+## When transitive dependencies remain
+
+Fixing your code leaves the copies pulled in by libraries. First check whether newer versions of those libraries have moved away. LangSmith 0.16.11 and LangGraph SDK 0.4.16 are reported to have switched to meteorjson. For dependencies that haven't, determine whether external input flows through that path, and record the remaining risk with the date you checked.
+
+## Our take
+
+Teams usually pick orjson for speed. Before replacing it, measure whether JSON handling is actually a bottleneck. If your requests mostly wait on a database or external APIs, the standard library may make no noticeable difference.
+
+The broader lesson is to plan for vulnerabilities that don't get a patch. If foundational libraries such as serializers, parsers, and crypto helpers are used through one wrapper, the next replacement is a small change.
+
+## References
+
+- [Trail of Bits: Unpatched critical vulnerabilities in orjson](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/)
+- [Python: json module](https://docs.python.org/3/library/json.html)

@@ -1,0 +1,137 @@
+---
+title: "orjson の未修正の脆弱性：影響の調べ方と置き換えの注意点"
+description: "Python の JSON library orjson に、公式の修正版がない脆弱性が公開されています。依存の確認、置き換え先の選び方、挙動の差を整理します。"
+date: "2026-12-27"
+status: "published"
+tags: ["Python", "Security", "orjson", "Dependency", "FastAPI"]
+thumbnail: ""
+author: "webhani"
+slug: "orjson-unpatched-vulnerabilities-replacement-guide-2026-12-27"
+---
+
+12月10日、Trail of Bits と OpenAI が、orjson の未修正の脆弱性を公開しました。影響には crash、request をまたいだ data の漏えい、JWT の偽造、任意 code の実行が含まれます。確認できた報道の範囲では、最新の 3.13.0 も影響を受け、修正版はまだ出ていません。「version を上げる」では対応できないのが今回の特徴です。
+
+## 公開されている主な問題
+
+| CVE | 対象 | 内容 |
+| --- | --- | --- |
+| CVE-2026-111182 | `loads()` | key cache の hash 衝突による key のすり替わり |
+| CVE-2026-111186 | `dumps()`（3.12.0 と 3.13.0） | heap buffer overflow |
+| CVE-2026-111189 | `loads()` | 解放済み `memoryview` の use-after-free |
+| CVE-2026-120506 | `dumps()`（compact serializer） | 範囲外書き込み |
+
+CVE の番号と対象 version は情報源によって差があります。対応を判断する前に、CVE record と Trail of Bits の一次情報を確認してください。古い version への downgrade は推奨されていません。
+
+## 使っているかを調べる
+
+直接の依存に書いていなくても、API framework や LLM 関連の SDK を通じて入っていることがよくあります。
+
+```bash
+pip show orjson                 # Required-by 欄を確認
+uv tree --frozen --invert --package orjson
+pipdeptree --reverse --packages orjson
+```
+
+repository 全体と、実際に動いている image の両方を確認してください。
+
+```bash
+docker run --rm your-image:tag pip show orjson
+```
+
+脆弱性 scanner が「問題なし」と表示しても、それだけで安心しないでください。修正版がない advisory の扱いは tool や database によって異なります。
+
+## 優先順位を決める
+
+次の順で対応するとよいでしょう。
+
+1. 外部からの JSON を `loads()` している service（public API、webhook 受信）
+2. 外部由来の data を `dumps()` している service
+3. 認証情報や JWT を扱う process
+4. 内部の信頼できる data だけを扱う batch
+
+## 置き換え先を選ぶ
+
+候補は3つです。
+
+- **標準の `json`**：依存が増えず、多くの用途に十分です
+- **`pydantic_core` や `jiter`**：性能が必要な parse 処理に向きます
+- **meteorjson**：Trail of Bits による一時的な fork です。orjson 3.13 の API を維持し、security 修正の対応は2027年5月31日までとされています
+
+meteorjson は移行の手間が小さい一方、期限があります。採用する場合は、導入方法を公式の README で確認し、期限前の次の移行を task にしておいてください。
+
+## 標準 `json` への置き換えと挙動の差
+
+`import` を差し替えるだけでは動きません。薄い wrapper に差をまとめます。
+
+```python
+# jsonio.py
+import dataclasses
+import json
+from datetime import date, datetime
+from typing import Any
+from uuid import UUID
+
+
+def _default(value: Any) -> Any:
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return dataclasses.asdict(value)
+    raise TypeError(f"Type is not JSON serializable: {type(value).__name__}")
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {name}")
+
+
+def dumps(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        default=_default,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def loads(data: str | bytes | bytearray) -> Any:
+    return json.loads(data, parse_constant=_reject_constant)
+```
+
+主な差は次のとおりです。
+
+| 項目 | orjson | 上の wrapper |
+| --- | --- | --- |
+| 戻り値 | `bytes` | `bytes` に揃えています |
+| `NaN`、`Infinity` の出力 | `null` | `ValueError` |
+| 64bit を超える整数 | error | そのまま処理されます |
+| `memoryview` の入力 | 可 | 不可 |
+| `OPT_*` option | あり | 個別の実装が必要 |
+
+NumPy の型、`Enum`、非文字列の key を使っている場合は、test で確認してください。特に署名や hash を JSON の byte 列から計算している箇所は、出力が1 byte 変わるだけで検証に失敗します。
+
+FastAPI で `ORJSONResponse` を指定している場合は、`JSONResponse` への変更も必要です。
+
+```python
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+app = FastAPI(default_response_class=JSONResponse)
+```
+
+## 推移的な依存が残る場合
+
+自分の code を直しても、library 経由の orjson は残ります。まず依存元の新しい version が別の library に移行していないかを確認してください。LangSmith 0.16.11 や LangGraph SDK 0.4.16 は meteorjson に切り替えたと報じられています。移行していない依存がある場合は、その経路に外部入力が流れるかを調べ、残るリスクと確認日を記録します。
+
+## webhani の見解
+
+orjson は速さを理由に選ばれることが多い library です。置き換えの前に、JSON 処理が実際に bottleneck かを測ってみてください。database や外部 API の待ち時間が大半なら、標準の `json` で体感できる差はないかもしれません。
+
+今回の教訓は、修正版が出ない脆弱性に備えることです。serializer、parser、暗号処理のような基盤の library は、1か所の wrapper 経由で使うようにしておくと、次の置き換えが小さな変更で済みます。
+
+## 参考
+
+- [Trail of Bits: Unpatched critical vulnerabilities in orjson](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/)
+- [Python: json module](https://docs.python.org/3/library/json.html)

@@ -1,0 +1,128 @@
+---
+title: "Ruby 4.1.0 upgrade 전 점검: 호환성 먼저, ZJIT는 그다음"
+description: "12월 25일 공개된 Ruby 4.1.0은 ZJIT를 production에 사용할 수 있다고 밝혔습니다. 먼저 고칠 호환성 변경과 YJIT 비교 방법을 정리합니다."
+date: "2026-12-27"
+status: "published"
+tags: ["Ruby", "Rails", "ZJIT", "Upgrade", "Performance"]
+thumbnail: ""
+author: "webhani"
+slug: "ruby-4-1-0-zjit-upgrade-compatibility-checklist-2026-12-27"
+---
+
+12월 25일 Ruby 4.1.0이 공개되었습니다. 핵심 변화는 ZJIT가 production에 사용할 수 있는 단계가 되었다는 점과, 기본 GC가 Ractor별로 동작한다는 점입니다. 다만 upgrade에서 먼저 할 일은 성능이 아니라 호환성 확인입니다.
+
+## 먼저 고쳐야 할 변경
+
+| 변경 | 영향 |
+| --- | --- |
+| `Symbol#to_s`가 frozen string 반환 | 결과를 직접 수정하면 `FrozenError` |
+| 모든 `Regexp` instance가 frozen | instance 변수나 singleton method 추가 실패 |
+| `ObjectSpace._id2ref` 제거 | 호출하는 code 수정 필요 |
+| `to_set`(`Set`, `Range`, `Enumerable`)이 인자를 받지 않음 | 인자를 넘기는 호출 실패 |
+| `prism`, `tsort`, `win32-registry`가 bundled gem으로 변경 | Bundler 환경에서는 `Gemfile`에 추가 |
+| `net-ftp`, `net-pop` 미포함 | 사용한다면 gem 추가 |
+
+가장 자주 만날 것은 `Symbol#to_s`입니다.
+
+```ruby
+# 4.1에서는 FrozenError
+key = :status.to_s
+key << "_count"
+
+# 수정: 새 문자열을 만듭니다
+key = "#{:status}_count"
+# 이후에 수정해야 한다면 dup
+key = :status.to_s.dup
+```
+
+중간 변수를 거친 수정은 grep으로 찾기 어렵습니다. 4.1에서 test를 실행하는 것이 확실하며, 내 code가 아니라 의존 gem에서 error가 날 수도 있습니다.
+
+```bash
+grep -rnE '_id2ref|to_s *<<|to_set\(' app lib config spec test
+grep -rnE "require ['\"](prism|tsort|win32/registry|net/ftp|net/pop)" app lib config bin
+```
+
+필요한 gem만 명시적으로 추가합니다.
+
+```ruby
+# Gemfile
+gem "prism"
+gem "tsort"
+gem "net-ftp"
+gem "net-pop"
+gem "win32-registry", platforms: :windows
+```
+
+## CI에서 두 version 함께 실행하기
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["4.0", "4.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - run: bin/rails test
+```
+
+native extension build에 실패하는 gem은 `bundle install` 단계에서 드러납니다.
+
+## ZJIT 시험하기
+
+`--yjit` 대신 `--zjit`를 지정하면 ZJIT가 켜집니다. build에는 Rust 1.85.0 이상이 필요하며, x86-64와 arm64의 macOS, Linux, BSD를 지원합니다. Ruby를 source에서 build하는 Docker image에 Rust가 없으면 ZJIT가 포함되지 않습니다.
+
+Rails에서는 boot 때만 쓰는 code의 compile을 줄이기 위해, 내장 YJIT 설정을 끄고 initializer에서 ZJIT를 켜도록 안내합니다.
+
+```ruby
+# config/application.rb
+config.yjit = false
+```
+
+```ruby
+# config/initializers/jit.rb
+if ENV["USE_ZJIT"] == "1" && defined?(RubyVM::ZJIT.enable)
+  RubyVM::ZJIT.enable
+elsif defined?(RubyVM::YJIT.enable)
+  RubyVM::YJIT.enable
+end
+```
+
+환경 변수로 전환하면 code 변경 없이 비교하고 되돌릴 수 있습니다. 기동 후에는 `RubyVM::ZJIT.enabled?`로 의도한 JIT가 동작하는지 확인하십시오.
+
+## 성능은 직접 측정해야 합니다
+
+release 시점 benchmark에 따르면, microbenchmark를 제외한 49개 중 30개에서 ZJIT가 YJIT보다 빨랐지만, 실제 application에 가까운 16개 평균은 약 3% 느렸다고 보고되었습니다. "production 사용 가능"이 "YJIT보다 빠르다"는 뜻은 아닙니다.
+
+다음 지표를 비교하십시오.
+
+- p50, p95, p99 latency
+- worker별 RSS
+- CPU 사용률
+- warm-up 시간 (deploy 직후의 latency)
+
+같은 instance type과 traffic 비율로 YJIT host와 ZJIT host를 나란히 두고 며칠 관찰하는 방법이 현실적입니다. 짧은 load test만으로는 warm-up과 memory 증가를 잘못 판단하기 쉽습니다.
+
+railsbench에서 4.0 대비 memory가 16% 줄었다는 수치도 보고되었습니다. 환경마다 다르므로 container memory limit은 실측한 뒤에 낮추십시오.
+
+## webhani의 견해
+
+SI나 유지보수 프로젝트에서는 두 단계로 나누는 것을 권장합니다.
+
+1. Ruby 4.1.0으로 올리고 JIT는 YJIT를 유지합니다
+2. 안정화된 뒤 일부 host에서 ZJIT를 비교합니다
+
+interpreter version과 JIT를 동시에 바꾸면 성능 저하의 원인을 찾기 어려워집니다. 중요한 system에 `.0` release를 서둘러 적용할 필요도 없습니다. CI에는 지금 추가하고, production 적용은 의존 gem의 지원 상황을 보고 정하는 것이 합리적입니다.
+
+Ractor별 GC는 반가운 개선이지만 Ractor는 여전히 experimental입니다. Puma와 Sidekiq으로 운영하는 일반적인 Rails application의 설계를 지금 바꿀 이유는 아닙니다.
+
+## 참고
+
+- [Ruby 4.1.0 Released](https://www.ruby-lang.org/en/news/2026/12/25/ruby-4-1-0-released/)
+- [Ruby NEWS](https://docs.ruby-lang.org/en/master/NEWS_md.html)

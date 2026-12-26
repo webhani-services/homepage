@@ -1,0 +1,125 @@
+---
+title: "Claude API MCP connector의 tool 이미지 지원: beta header와 주의점"
+description: "MCP tool이 반환한 이미지를 Claude가 받을 수 있는 beta가 추가되었습니다. 설정 방법, 이미지가 생략되는 조건, prompt injection 대비를 정리합니다."
+date: "2026-12-27"
+status: "published"
+tags: ["Claude", "MCP", "AI Agent", "API", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-api-mcp-connector-tool-images-beta-2026-12-27"
+---
+
+12월 18일, Claude API의 MCP connector에 tool이 반환한 이미지를 Claude가 받는 beta가 추가되었습니다. 이전 header에서는 이미지가 text block으로 대체되었습니다. dashboard chart나 화면 screenshot을 반환하는 MCP server를 사용한다면, agent가 그 내용을 직접 보고 작업할 수 있게 됩니다.
+
+## 활성화 방법
+
+`mcp-client-2026-11-21` beta header가 필요합니다. 다른 `mcp-client` header와 함께 보내면 400 error가 발생하므로, 추가하지 말고 교체해야 합니다.
+
+```python
+import anthropic
+
+client = anthropic.Anthropic()
+
+messages = [{"role": "user", "content": "이번 주 error rate panel을 렌더링하고 이상한 점을 알려 주세요."}]
+
+response = client.beta.messages.create(
+    model="claude-sonnet-5-6",
+    max_tokens=4096,
+    betas=["mcp-client-2026-11-21"],
+    mcp_servers=[
+        {
+            "type": "url",
+            "url": "https://mcp.example.com/mcp",
+            "name": "dashboards",
+            "authorization_token": "YOUR_TOKEN",
+        }
+    ],
+    tools=[
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "dashboards",
+            "default_config": {"enabled": False},
+            "configs": {"render_panel": {"enabled": True}},
+        }
+    ],
+    messages=messages,
+)
+```
+
+`default_config`로 모든 tool을 끄고 필요한 tool만 `configs`에서 켭니다. 이미지 사용 여부와 관계없이 이런 allowlist 방식을 권장합니다.
+
+server `name`은 ASCII 영문자, 숫자, hyphen, underscore만 사용하십시오. Opus 5.6과 Sonnet 5.6은 이름을 검증하며, 맞지 않으면 `mcp_server_name_invalid`를 반환합니다.
+
+## 이미지가 실제로 전달되었는지 확인하기
+
+이미지는 `mcp_tool_result`의 `content` 안에 `image` block으로 들어옵니다. 조건에 따라 생략되므로 당연히 있다고 가정하면 안 됩니다.
+
+```python
+data = response.model_dump()
+
+for block in data["content"]:
+    if block["type"] != "mcp_tool_result":
+        continue
+    parts = block["content"] if isinstance(block["content"], list) else []
+    images = sum(1 for p in parts if p["type"] == "image")
+    print(block["tool_use_id"], "error=", block["is_error"], "images=", images)
+```
+
+이 개수를 log로 남기면 "agent가 chart를 잘못 읽은 것"과 "chart를 아예 보지 못한 것"을 구분할 수 있습니다.
+
+대화를 이어갈 때는 assistant message를 수정하지 말고 그대로 돌려보내며, 같은 beta header를 유지합니다.
+
+```python
+messages.append({"role": "assistant", "content": response.content})
+messages.append({"role": "user", "content": "peak 시각은 언제였습니까?"})
+```
+
+용량을 줄이려고 과거 이미지 block을 제거하는 로직이 있다면 다시 검토하십시오. Opus 5.6과 Sonnet 5.6에서는 이전 message를 편집하는 code가 문제를 일으킬 수 있습니다.
+
+## 이미지가 생략되는 조건
+
+문서에 따르면 다음 경우에는 이미지가 생략됩니다.
+
+- `mcp-client-2026-11-21` header가 없는 경우
+- tool이 error를 반환한 경우
+- Claude 4.7 이하 model을 사용하는 경우
+- Azure에서 호스팅하는 Microsoft Foundry deployment를 사용하는 경우
+
+다음 경우에도 생략될 수 있습니다.
+
+- animation, 아주 작은 이미지, 지원하지 않는 형식 (지원 형식은 JPEG, PNG, GIF, WebP)
+- 이미지가 너무 크거나 많은 경우
+- fallback model로 전환된 뒤의 tool result
+- tool result clearing이 켜진 경우
+- 조직이 zero data retention, customer-managed encryption keys, Access Transparency를 사용하는 경우
+
+enterprise 프로젝트에서는 마지막 항목이 중요합니다. 개발 계정에서는 잘 되는데 고객사의 운영 조직에서는 이미지가 전달되지 않을 수 있습니다. 실제 운영과 같은 조직 설정으로 검증하십시오. MCP connector 자체가 zero data retention 대상이 아니라는 점도 설계 전에 확인해야 합니다.
+
+## 이미지는 신뢰할 수 없는 입력입니다
+
+이미지는 여러분의 code가 검사하기 전에 Claude에게 전달됩니다. 이미지 속 글자를 이용한 prompt injection이 가능합니다.
+
+- 운영 주체를 알고 있는 MCP server에만 연결합니다
+- 문의 내용이나 게시판처럼 외부 사용자가 만든 화면을 capture하는 tool은 주의합니다
+- 이미지를 읽는 agent에게 삭제나 전송 같은 쓰기 tool을 함께 주지 않습니다
+- 되돌릴 수 없는 작업에는 사람의 승인을 넣습니다
+
+text tool result에 적용하던 filtering은 connector를 통해 들어오는 이미지에는 적용되지 않습니다. 검사가 필수라면 자체 MCP client에서 tool을 실행하고, 이미지를 확인한 뒤 model에 전달하는 구성을 고려하십시오.
+
+## webhani의 견해
+
+모니터링 chart 확인, UI layout 깨짐 점검, 생성한 report의 배치 검토 등이 적합한 용도입니다. 반면 원본 수치를 API로 얻을 수 있다면 JSON을 반환하는 편이 더 정확하고 비용도 예측하기 쉽습니다. 화면의 모양 자체가 정보일 때 이미지를 사용하는 것이 좋습니다.
+
+도입 순서는 다음을 권장합니다.
+
+1. 읽기 전용 tool 하나만 allowlist에 넣어 시험합니다
+2. 이미지 개수와 token 사용량을 기록합니다
+3. 이미지가 생략될 때의 fallback(수치를 text로 반환 등)을 마련합니다
+4. beta이므로 header와 응답 처리를 한 곳에 모아 둡니다
+
+tool이 이미지와 함께 짧은 text 요약도 반환하면, 이미지가 빠져도 agent는 작업을 계속할 수 있습니다.
+
+## 참고
+
+- [MCP connector (Claude Docs)](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)
+- [Claude Platform release notes](https://platform.claude.com/docs/en/release-notes/overview)

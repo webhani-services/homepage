@@ -1,0 +1,125 @@
+---
+title: "Claude API の MCP connector で tool の画像を扱う：beta header と落とし穴"
+description: "MCP server が返す画像を Claude が受け取れる beta が追加されました。header の指定、画像が省かれる条件、prompt injection への備えを整理します。"
+date: "2026-12-27"
+status: "published"
+tags: ["Claude", "MCP", "AI Agent", "API", "Security"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-api-mcp-connector-tool-images-beta-2026-12-27"
+---
+
+12月18日、Claude API の MCP connector に、tool が返した画像を Claude が受け取る beta が追加されました。これまでの header では画像は text block に置き換えられていました。dashboard の chart や画面の screenshot を返す MCP server を使っている場合、agent ができることが変わります。
+
+## 有効にする方法
+
+必要なのは `mcp-client-2026-11-21` という beta header です。ほかの `mcp-client` 系 header と併用すると 400 error になるため、追加ではなく差し替えてください。
+
+```python
+import anthropic
+
+client = anthropic.Anthropic()
+
+messages = [{"role": "user", "content": "今週の error rate の panel を描画して、異常があれば指摘してください。"}]
+
+response = client.beta.messages.create(
+    model="claude-sonnet-5-6",
+    max_tokens=4096,
+    betas=["mcp-client-2026-11-21"],
+    mcp_servers=[
+        {
+            "type": "url",
+            "url": "https://mcp.example.com/mcp",
+            "name": "dashboards",
+            "authorization_token": "YOUR_TOKEN",
+        }
+    ],
+    tools=[
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "dashboards",
+            "default_config": {"enabled": False},
+            "configs": {"render_panel": {"enabled": True}},
+        }
+    ],
+    messages=messages,
+)
+```
+
+`default_config` で全 tool を無効にし、必要な tool だけを有効にしています。画像を扱うかどうかに関係なく、この allowlist の形をおすすめします。
+
+server の `name` は、ASCII の英数字、hyphen、underscore にしてください。Opus 5.6 と Sonnet 5.6 では名前が検証され、不正な場合は `mcp_server_name_invalid` が返ります。
+
+## 画像が実際に届いたかを確認する
+
+画像は `mcp_tool_result` の `content` に `image` block として含まれます。条件によっては省かれるため、「届いたはず」を前提にしないことが大切です。
+
+```python
+data = response.model_dump()
+
+for block in data["content"]:
+    if block["type"] != "mcp_tool_result":
+        continue
+    parts = block["content"] if isinstance(block["content"], list) else []
+    images = sum(1 for p in parts if p["type"] == "image")
+    print(block["tool_use_id"], "error=", block["is_error"], "images=", images)
+```
+
+この件数を log に残しておくと、「agent が chart を読み違えた」のか「そもそも chart を見ていない」のかを切り分けられます。
+
+会話を続けるときは、assistant の message を変更せずに返し、同じ beta header を使い続けます。
+
+```python
+messages.append({"role": "assistant", "content": response.content})
+messages.append({"role": "user", "content": "ピークの時刻を教えてください。"})
+```
+
+履歴の容量を減らすために画像 block を削る処理がある場合は、見直してください。Opus 5.6 と Sonnet 5.6 は、過去の message を編集する code と相性がよくありません。
+
+## 画像が省かれる条件
+
+document では、次の場合は画像が省かれるとされています。
+
+- `mcp-client-2026-11-21` header がない
+- tool が error を返した
+- Claude 4.7 以前の model を使っている
+- Azure 上の Microsoft Foundry deployment を使っている
+
+次の場合も省かれることがあります。
+
+- animation、極端に小さい画像、未対応の形式（対応は JPEG、PNG、GIF、WebP）
+- 画像が大きすぎる、または多すぎる
+- fallback model に切り替わった後の tool result
+- tool result clearing が有効
+- 組織が zero data retention、customer-managed encryption keys、Access Transparency を利用している
+
+enterprise 案件では最後の項目が効きます。開発用の account では動くのに、顧客の本番組織では画像が届かない、という状況が起こり得ます。検証は本番と同じ組織設定で行ってください。また、MCP connector 自体が zero data retention の対象外である点も、設計前に確認が必要です。
+
+## 画像は信頼できない入力です
+
+画像は、あなたの code が検査する前に Claude に届きます。画像内の文字で Claude を誘導する prompt injection が可能です。
+
+- 接続するのは、運用元を把握している MCP server に限る
+- 外部の user が内容を作れる画面（問い合わせ内容、掲示板など）の screenshot を返す tool には注意する
+- 画像を読む agent に、削除や送信などの書き込み系 tool を同時に持たせない
+- 不可逆な操作には人の承認を挟む
+
+text の tool result では filter や pattern 検査を挟んでいたとしても、connector 経由の画像には同じ方法が使えません。検査が必須の場合は、connector を使わず、自前の MCP client で tool を実行して画像を確認してから渡す構成を検討してください。
+
+## webhani の見解
+
+有用な場面は、運用監視の chart の確認、UI の表示崩れの確認、帳票の layout 確認などです。一方、数値が API で取れるなら、画像よりも JSON を返すほうが正確で、cost も予測しやすくなります。画像は「見た目そのものが情報である場合」に使うのが妥当です。
+
+導入の手順としては、次の順がおすすめです。
+
+1. 読み取り専用の tool 1つを allowlist に入れて試す
+2. 画像の件数と token 使用量を log に記録する
+3. 画像が省かれた場合の fallback（数値を text で返すなど）を用意する
+4. beta であることを踏まえ、header と処理を1か所にまとめておく
+
+tool 側で画像と一緒に短い text の要約も返すようにしておくと、画像が省かれても agent は作業を続けられます。
+
+## 参考
+
+- [MCP connector（Claude Docs）](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)
+- [Claude Platform release notes](https://platform.claude.com/docs/en/release-notes/overview)
