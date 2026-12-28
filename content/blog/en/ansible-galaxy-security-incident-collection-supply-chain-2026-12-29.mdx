@@ -1,0 +1,106 @@
+---
+title: "Ansible Galaxy Is Offline: What to Check Before Your Next Playbook Run"
+description: "Ansible Galaxy was taken offline after a security incident. How to inventory installed collections, avoid false reassurance, and keep deployments moving."
+date: "2026-12-29"
+status: "published"
+tags: ["Ansible", "Security", "Supply Chain", "DevOps", "CI/CD"]
+thumbnail: ""
+author: "webhani"
+slug: "ansible-galaxy-security-incident-collection-supply-chain-2026-12-29"
+---
+
+Ansible Galaxy has been offline since December 26. The Ansible community team has confirmed a security incident, taken the site down, rotated credentials, and invalidated sessions while it investigates.
+
+## Separate what is confirmed from what is claimed
+
+The distinction matters when you decide how far to go.
+
+- **From the Ansible community team**: a security incident, the site offline, credentials rotated, sessions invalidated.
+- **From the security firm Lava**: the intrusion used a zero-day, began on December 7, and was found on December 26. The community team's notice does not mention either the zero-day or that date.
+- **Unknown**: whether any collection content was altered. No malicious collection had been named when we checked.
+
+Our recommendation is to use December 7 as a conservative starting point for your review, and to revise it when official findings are published.
+
+## Why this reaches further than a developer laptop
+
+Collections contain Python code that runs on the control node, and modules that run on managed hosts, often with `become: true`. The control node typically holds SSH keys, vault passwords, and cloud credentials. A tampered collection would sit very close to all of them.
+
+## Take inventory
+
+List what is installed on developer machines, CI runners, and automation servers.
+
+```bash
+ansible-galaxy collection list --format json > collections-$(hostname)-$(date +%F).json
+ansible-galaxy role list
+```
+
+Then work out where each copy came from. CI job logs, execution environment image build dates, internal artifact stores, and mirrors are all relevant. A mirror that synced after December 7 carries the same question as a direct download. Do not rely on file timestamps alone.
+
+Do not stop at collections. Roles installed from Galaxy run with the same privileges, and `ansible-galaxy` offers no `verify` subcommand for them. Compare them against their upstream repositories, including roles you vendored into your own repository after downloading them from Galaxy.
+
+## Be careful with verification
+
+It is tempting to run the following and relax:
+
+```bash
+ansible-galaxy collection verify community.general --offline
+```
+
+The `--offline` check compares installed files against the manifest that came with the same archive. It detects changes made after installation. It cannot tell you the archive itself was genuine, because a tampered archive would carry a matching manifest. According to StepSecurity's analysis, community content on Galaxy is also unsigned, so there is often no signature to fall back on.
+
+A meaningful comparison needs a reference from before the window: a checksum you recorded at review time, an image built earlier, or the upstream Git tag.
+
+```bash
+# Hash an installed collection tree in a stable order
+hash_tree() {
+  (cd "$1" && find . -type f ! -path '*/__pycache__/*' -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum)
+}
+
+hash_tree /path/to/known-good/community/general > good.txt
+hash_tree ~/.ansible/collections/ansible_collections/community/general > current.txt
+diff good.txt current.txt && echo "identical"
+```
+
+Compare the same version on both sides, or the differences will mean nothing. Note that this verifies equality with your reference, so its value depends on how much you trust that reference.
+
+## Keeping deployments running
+
+If you need to install something while Galaxy is unavailable, you can point to a Git repository and pin a commit.
+
+```yaml
+# requirements.yml
+collections:
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: "<full commit SHA you reviewed>"
+```
+
+```bash
+ansible-galaxy collection install -r requirements.yml -p ./collections --no-deps
+```
+
+`--no-deps` stops the installer from trying to resolve dependencies from a Galaxy server, so list each dependency yourself. A Git source is not automatically trustworthy either: check that the repository is the official upstream, and remember that no Galaxy signature verification applies to it.
+
+Often the better option is to change nothing. If you have an execution environment image built before December 7, keep using it and postpone rebuilds.
+
+## Our view
+
+This incident exposes a common gap. Many teams pin application dependencies with lockfiles and hashes, while infrastructure automation, which holds far more privilege, installs whatever a registry serves at run time. A version number in `requirements.yml` says which release you asked for, not which bytes you received.
+
+We suggest moving toward:
+
+1. Build execution environments once, then promote the same image through environments
+2. Record checksums of collection artifacts at review time
+3. Run playbooks with no registry access at execution time
+4. Scope control node credentials per environment
+
+If your review finds an unexplained difference, stop using that control node, preserve it for investigation, and rotate every credential it could read.
+
+## Checklist
+
+- Freeze collection and role updates
+- Inventory control nodes, runners, images, and mirrors
+- Identify anything fetched since December 7
+- Compare against references recorded before that date
+- Follow the Ansible community team's updates before restoring normal installs

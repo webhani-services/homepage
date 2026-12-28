@@ -1,0 +1,100 @@
+---
+title: "Claude Code Changed Its Defaults: Pin Model and Effort Where It Matters"
+description: "Claude Code 2.1.354 moved the defaults to Opus 5.6 and Sonnet 5.6 with medium effort. Here is how to decide what to pin in CI and what to leave floating."
+date: "2026-12-29"
+status: "published"
+tags: ["Claude Code", "LLM", "CI/CD", "AI", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-default-model-effort-pinning-ci-2026-12-29"
+---
+
+According to release write-ups, Claude Code 2.1.354 (December 21) made Claude Opus 5.6 and Sonnet 5.6 the default models on most plans and providers, with effort starting at medium on the 5.6 models. Enterprise organizations are reported to be an exception: the new models stay off until an admin enables them.
+
+For interactive use this is a small event. You notice the model name, adjust, and move on. For unattended runs, such as a review bot, a nightly refactoring job, or a release-note generator, a changed default means the same pipeline now behaves differently, and nothing in your repository shows why.
+
+## What can drift
+
+Two things decide how a run behaves: which model answers, and how much effort it spends. If your job specifies neither, both follow the installed CLI version and the account's defaults. If your CI installs the latest CLI on each run, those can change between Tuesday and Wednesday.
+
+The effects show up indirectly:
+
+- Review comments become more or less detailed
+- A job that used to finish inside its timeout starts hitting it
+- Token spend per run moves in either direction
+- A golden-output check fails with no code change
+
+## The precedence rules are worth reading once
+
+Per the Claude Code documentation, the two settings do not follow the same override pattern.
+
+| Setting | Session override | Environment variable | Which wins |
+|---|---|---|---|
+| Model | `--model`, `/model` | `ANTHROPIC_MODEL` | The flag or command |
+| Effort | `--effort`, `/effort` | `CLAUDE_CODE_EFFORT_LEVEL` | The environment variable |
+
+The second row is the one that surprises people. If a runner image or an organization-level CI variable sets `CLAUDE_CODE_EFFORT_LEVEL`, the `--effort` flag in your workflow does not take effect. Check the runner environment before concluding that a flag works.
+
+Administrators can also cap effort with `maxEffortLevel` in managed settings, so a requested level may be lowered by policy.
+
+## Pin unattended runs explicitly
+
+For CI, we recommend stating the CLI version, model, and effort in the workflow file itself, where a reviewer can see them change.
+
+```yaml
+# .github/workflows/ai-review.yml (excerpt)
+env:
+  CLAUDE_CLI_VERSION: "2.1.358" # bump through a pull request
+  REVIEW_MODEL: "claude-sonnet-5-6"
+  REVIEW_EFFORT: "high"
+
+steps:
+  - run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}"
+  - name: Review the diff
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_EFFORT_LEVEL: ${{ env.REVIEW_EFFORT }}
+    run: |
+      git diff origin/main...HEAD |
+        claude -p "Review this diff for correctness bugs." \
+          --model "$REVIEW_MODEL" \
+          --output-format json > review.json
+```
+
+Setting effort through the environment variable is deliberate: it sits at the top of the precedence order, so an inherited value cannot silently replace it.
+
+The excerpt assumes the checkout step fetches enough history for the diff (`fetch-depth: 0` with `actions/checkout`). Also treat the diff as untrusted input. A review job only needs to read and report, so do not grant it shell or write tools, and keep it away from secrets it does not need.
+
+Then record what actually ran. The JSON result reports usage per model, which makes a useful one-line audit in the job log.
+
+```bash
+jq '{models: (.modelUsage | keys), cost: .total_cost_usd, ms: .duration_ms}' review.json
+```
+
+## Do not pin everything
+
+Pinning has a cost. A pinned model ID eventually gets retired, and a pinned CLI misses security fixes. Our working split looks like this:
+
+- **Interactive development**: let defaults float. Developers see the change and can switch with `/model` if a task needs it.
+- **CI jobs that gate merges or publish output**: pin CLI version, model, and effort.
+- **Experimental or advisory jobs**: float, but log the resolved model so you can explain a change later.
+
+For anything pinned, give it an owner and a date. A monthly pull request that bumps the three values is usually enough.
+
+## How to compare before switching
+
+Do not decide on effort level from a general impression. Take 10 to 20 past pull requests where you already know the real findings, run the job against each with both configurations, and compare:
+
+1. Known bugs caught
+2. False positives a human had to dismiss
+3. Wall-clock time
+4. Cost per run
+
+A higher effort level that finds one more real bug may be worth it for a payment service and not for a marketing site. That is a per-repository decision, which is another reason to keep the values in the repository.
+
+## Takeaways
+
+- Search your workflows for `claude -p` and check whether each one names a model and effort
+- Look for `CLAUDE_CODE_EFFORT_LEVEL` in runner images and organization variables
+- Log the resolved model on every unattended run
+- Verify the defaults for your own plan and version with the official changelog, since the details above come from release write-ups and vary by plan
