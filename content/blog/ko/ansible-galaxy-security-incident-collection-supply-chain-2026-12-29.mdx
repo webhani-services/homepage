@@ -1,0 +1,106 @@
+---
+title: "Ansible Galaxy 중단: 다음 playbook 실행 전에 확인할 것"
+description: "보안 사고로 Ansible Galaxy가 offline 상태입니다. Collection 전수 조사, 검증 명령의 한계, 배포를 이어가는 방법을 정리합니다."
+date: "2026-12-29"
+status: "published"
+tags: ["Ansible", "Security", "Supply Chain", "DevOps", "CI/CD"]
+thumbnail: ""
+author: "webhani"
+slug: "ansible-galaxy-security-incident-collection-supply-chain-2026-12-29"
+---
+
+Ansible Galaxy는 12월 26일부터 offline 상태입니다. Ansible 커뮤니티 팀은 보안 사고를 확인했고, 사이트를 내린 뒤 자격 증명을 교체하고 Session을 무효화하며 조사하고 있습니다.
+
+## 확인된 사실과 주장을 구분해야 합니다
+
+어디까지 대응할지 정하려면 이 구분이 중요합니다.
+
+- **Ansible 커뮤니티 팀 발표**: 보안 사고 발생, 사이트 중단, 자격 증명 교체, Session 무효화.
+- **보안 업체 Lava의 보고**: 침입에 Zero-day가 사용되었고 12월 7일에 시작되어 12월 26일에 발견되었다는 내용입니다. 커뮤니티 팀 공지에는 Zero-day와 이 날짜가 모두 언급되지 않습니다.
+- **미확인**: Collection 내용이 변조되었는지 여부. 확인 시점까지 악성 Collection은 지목되지 않았습니다.
+
+당사는 12월 7일을 보수적인 조사 시작점으로 삼고, 공식 조사 결과가 나오면 조정하는 것을 권장합니다.
+
+## 개발자 PC에서 끝나지 않는 이유
+
+Collection에는 control node에서 실행되는 Python 코드와 관리 대상 Host에서(대개 `become: true`로) 실행되는 Module이 들어 있습니다. control node에는 보통 SSH Key, vault 암호, Cloud 자격 증명이 있습니다. 변조된 Collection은 이 모두와 매우 가까운 곳에서 동작합니다.
+
+## 전수 조사를 합니다
+
+개발 장비, CI runner, 자동화 Server에 설치된 항목을 목록으로 만듭니다.
+
+```bash
+ansible-galaxy collection list --format json > collections-$(hostname)-$(date +%F).json
+ansible-galaxy role list
+```
+
+그다음 각 사본을 언제, 어디에서 받았는지 확인합니다. CI 작업 로그, execution environment 이미지의 Build 날짜, 사내 Artifact 저장소, Mirror가 모두 단서가 됩니다. 12월 7일 이후 동기화한 Mirror는 직접 내려받은 것과 똑같이 다뤄야 합니다. 파일 Timestamp만으로 판단하지 마십시오.
+
+Collection만 확인해서는 안 됩니다. Galaxy에서 설치한 role도 같은 권한으로 실행되지만, `ansible-galaxy`에는 role용 `verify` 하위 명령이 없습니다. Upstream Repository와 비교하십시오. Galaxy에서 받아 자체 Repository에 포함해 둔 role도 대상입니다.
+
+## 검증 명령의 한계
+
+다음 명령을 실행하고 안심하기 쉽습니다.
+
+```bash
+ansible-galaxy collection verify community.general --offline
+```
+
+`--offline` 검사는 설치된 파일을 같은 Archive에 포함된 manifest와 비교합니다. 설치 이후의 변경은 찾을 수 있지만 Archive 자체가 정상인지는 알 수 없습니다. 변조된 Archive라면 manifest도 일치할 것이기 때문입니다. StepSecurity의 분석에 따르면 Galaxy의 커뮤니티 콘텐츠는 서명되지 않으므로, 서명에 의존할 수 없는 경우도 많습니다.
+
+의미 있는 비교에는 해당 기간 이전의 기준이 필요합니다. 리뷰 시점에 기록한 Checksum, 이전에 Build한 이미지, Upstream Git 태그 등이 해당합니다.
+
+```bash
+# 설치된 Collection을 일정한 순서로 Hash 계산
+hash_tree() {
+  (cd "$1" && find . -type f ! -path '*/__pycache__/*' -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum)
+}
+
+hash_tree /path/to/known-good/community/general > good.txt
+hash_tree ~/.ansible/collections/ansible_collections/community/general > current.txt
+diff good.txt current.txt && echo "동일"
+```
+
+양쪽에서 같은 버전을 비교해야 합니다. 그렇지 않으면 차이가 아무 의미도 없습니다. 또한 이 방법은 기준과의 일치만 확인하므로, 신뢰도는 기준을 얼마나 믿을 수 있는지에 달려 있습니다.
+
+## 배포를 이어가는 방법
+
+Galaxy를 쓸 수 없는 동안 설치가 꼭 필요하다면 Git Repository를 지정하고 Commit을 고정할 수 있습니다.
+
+```yaml
+# requirements.yml
+collections:
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: "<검토를 마친 전체 Commit SHA>"
+```
+
+```bash
+ansible-galaxy collection install -r requirements.yml -p ./collections --no-deps
+```
+
+`--no-deps`는 Galaxy Server에서 의존성을 해석하려는 동작을 막으므로, 필요한 Collection은 직접 나열해야 합니다. Git을 지정했다고 자동으로 안전해지는 것도 아닙니다. 공식 Upstream Repository인지 확인하고, Galaxy 서명 검증이 적용되지 않는다는 점을 기억해야 합니다.
+
+대부분의 경우 가장 나은 선택은 아무것도 바꾸지 않는 것입니다. 12월 7일 이전에 Build한 execution environment 이미지가 있다면 계속 사용하고 재Build를 미룹니다.
+
+## webhani의 관점
+
+이번 사고는 흔한 빈틈을 드러냅니다. Application 의존성은 lockfile과 Hash로 고정하면서, 훨씬 큰 권한을 가진 인프라 자동화는 실행 시점에 Registry가 내려주는 것을 그대로 설치하는 팀이 적지 않습니다. `requirements.yml`의 버전 번호는 어떤 릴리스를 요청했는지를 말할 뿐, 어떤 바이트를 받았는지는 보장하지 않습니다.
+
+다음 방향으로의 전환을 권장합니다.
+
+1. execution environment는 한 번만 Build하고 같은 이미지를 환경별로 승격합니다
+2. 리뷰 시점에 Collection의 Checksum을 기록합니다
+3. 실행 시점에는 Registry 접근 없이 playbook을 돌립니다
+4. control node의 자격 증명을 환경별로 분리합니다
+
+설명되지 않는 차이를 발견하면 해당 control node 사용을 중단하고, 조사를 위해 보존한 뒤, 읽을 수 있었던 자격 증명을 모두 교체하십시오.
+
+## Checklist
+
+- Collection과 role 업데이트를 동결합니다
+- control node, runner, 이미지, Mirror를 전수 조사합니다
+- 12월 7일 이후 내려받은 항목을 식별합니다
+- 그 이전에 기록한 기준과 비교합니다
+- 정상 설치를 재개하기 전에 커뮤니티 팀의 후속 공지를 확인합니다

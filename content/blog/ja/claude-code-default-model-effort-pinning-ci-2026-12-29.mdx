@@ -1,0 +1,100 @@
+---
+title: "Claude Codeのデフォルト変更: モデルとeffortをどこで固定するか"
+description: "Claude Code 2.1.354でデフォルトがOpus 5.6とSonnet 5.6、effortはmediumになりました。CIで固定すべき値と、追従させてよい値を整理します。"
+date: "2026-12-29"
+status: "published"
+tags: ["Claude Code", "LLM", "CI/CD", "AI", "DevOps"]
+thumbnail: ""
+author: "webhani"
+slug: "claude-code-default-model-effort-pinning-ci-2026-12-29"
+---
+
+リリース解説によると、Claude Code 2.1.354(12月21日)で、多くのプランとプロバイダーのデフォルトモデルがClaude Opus 5.6とSonnet 5.6になり、5.6系のeffortはmediumから始まります。Enterpriseは例外で、管理者が有効にするまで新モデルはオフと伝えられています。
+
+対話的に使う分には小さな変化です。モデル名に気づいて、必要なら切り替えれば済みます。一方、レビューbot、夜間のリファクタリングジョブ、リリースノート生成のような無人実行では事情が違います。同じパイプラインの挙動が変わるのに、リポジトリには何の差分も残りません。
+
+## 何がずれるのか
+
+実行の挙動を大きく左右するのは、どのモデルが応答するかと、どれだけのeffortをかけるかの2つです。ジョブでどちらも指定していなければ、インストールされたCLIのバージョンとアカウントのデフォルトに従います。CIで毎回最新のCLIを入れている場合、火曜と水曜で結果が変わる可能性があります。
+
+影響は間接的に現れます。
+
+- レビューコメントの詳しさが変わる
+- タイムアウト内に終わっていたジョブが超過する
+- 1回あたりのトークン消費が増減する
+- コードを変えていないのに出力の比較テストが落ちる
+
+## 優先順位は一度確認しておく
+
+Claude Codeのドキュメントによると、2つの設定は上書きの順序が同じではありません。
+
+| 設定 | セッション指定 | 環境変数 | 優先されるもの |
+|---|---|---|---|
+| モデル | `--model`, `/model` | `ANTHROPIC_MODEL` | フラグ・コマンド |
+| effort | `--effort`, `/effort` | `CLAUDE_CODE_EFFORT_LEVEL` | 環境変数 |
+
+見落としやすいのは2行目です。runnerのイメージや組織レベルのCI変数に `CLAUDE_CODE_EFFORT_LEVEL` が入っていると、workflowに書いた `--effort` は効きません。フラグが効いていると判断する前に、runnerの環境変数を確認してください。
+
+また、管理者はmanaged settingsの `maxEffortLevel` で上限を設けられるため、指定した値がポリシーで下げられることもあります。
+
+## 無人実行は明示的に固定する
+
+CIでは、CLIのバージョン、モデル、effortをworkflowファイルに書くことをおすすめします。変更がレビュー対象になるためです。
+
+```yaml
+# .github/workflows/ai-review.yml (抜粋)
+env:
+  CLAUDE_CLI_VERSION: "2.1.358" # 更新はpull request経由
+  REVIEW_MODEL: "claude-sonnet-5-6"
+  REVIEW_EFFORT: "high"
+
+steps:
+  - run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}"
+  - name: 差分をレビュー
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_EFFORT_LEVEL: ${{ env.REVIEW_EFFORT }}
+    run: |
+      git diff origin/main...HEAD |
+        claude -p "この差分の不具合をレビューしてください。" \
+          --model "$REVIEW_MODEL" \
+          --output-format json > review.json
+```
+
+effortを環境変数で指定しているのは意図的です。優先順位が最も高いため、引き継がれた値に黙って置き換えられることがありません。
+
+この抜粋は、差分を取れるだけの履歴がcheckoutされていることを前提にしています(`actions/checkout` では `fetch-depth: 0`)。また、差分は信頼できない入力として扱ってください。レビューに必要なのは読み取りと結果の出力だけです。シェルや書き込みのツールは許可せず、不要なシークレットも渡さないようにします。
+
+あわせて、実際に使われた値を記録します。JSON出力にはモデルごとの利用量が含まれるので、ジョブログに1行残すだけで監査に使えます。
+
+```bash
+jq '{models: (.modelUsage | keys), cost: .total_cost_usd, ms: .duration_ms}' review.json
+```
+
+## すべてを固定しない
+
+固定にはコストもあります。固定したモデルIDはいずれ廃止されますし、CLIを固定すればセキュリティ修正を取り逃がします。当社では次のように分けることを推奨しています。
+
+- **対話的な開発**: デフォルトに追従します。開発者は変化に気づけますし、必要なら `/model` で切り替えられます。
+- **マージの判定や公開物の生成を行うCIジョブ**: CLIのバージョン、モデル、effortを固定します。
+- **実験的・参考情報のジョブ**: 追従させますが、解決されたモデルは記録します。
+
+固定した値には担当者と見直し日を決めてください。月1回、3つの値を更新するpull requestを出す運用で十分なことが多いです。
+
+## 切り替える前の比較方法
+
+effortの値は印象で決めないほうが安全です。本当の指摘事項が分かっている過去のpull requestを10〜20件選び、両方の構成で実行して比較します。
+
+1. 既知の不具合を検出できた数
+2. 人が却下する必要があった誤検出の数
+3. 実行時間
+4. 1回あたりのコスト
+
+effortを上げて不具合が1件多く見つかる場合、決済サービスなら見合うかもしれませんが、コーポレートサイトではそうとは限りません。これはリポジトリごとの判断です。値をリポジトリに置く理由の一つでもあります。
+
+## まとめ
+
+- workflow内の `claude -p` を検索し、モデルとeffortを指定しているか確認する
+- runnerイメージと組織変数に `CLAUDE_CODE_EFFORT_LEVEL` がないか調べる
+- 無人実行では解決されたモデルを必ず記録する
+- 上記のデフォルト情報はリリース解説に基づき、プランによって異なります。ご自身の環境については公式changelogで確認してください

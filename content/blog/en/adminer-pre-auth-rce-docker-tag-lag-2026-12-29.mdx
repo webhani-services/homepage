@@ -1,0 +1,110 @@
+---
+title: "Adminer Pre-Auth RCE: Upgrading Means Checking Running Containers"
+description: "Adminer 6.3.4 fixes a critical pre-authentication RCE. The official Docker tags lagged behind the fix, so verify the version your containers actually run."
+date: "2026-12-29"
+status: "published"
+tags: ["Security", "Docker", "Database", "PostgreSQL", "PHP"]
+thumbnail: ""
+author: "webhani"
+slug: "adminer-pre-auth-rce-docker-tag-lag-2026-12-29"
+---
+
+An advisory published on December 25 (GHSA-ppcf-545x-q33p, rated CVSS 9.8) describes remote code execution in Adminer that requires no login. Adminer 6.3.4 contains the fix. If anyone can reach your Adminer login page, treat this as urgent.
+
+## What is affected
+
+Based on the reporting available so far:
+
+- The flaw is in Adminer's PostgreSQL connection code. A NUL byte placed in the database name causes the connection string to be misread, letting an attacker inject OpenSSL options and load code that runs as the web server user.
+- Releases through 6.3.3 are affected. The 5.x line is affected too, and no fixed 5.x release was listed at publication.
+- The advisory includes a working proof of concept. No real-world exploitation had been reported when we checked.
+
+Even if your team only uses Adminer for MySQL, do not assume you are safe. The login page is where the driver is chosen, so the question is what your PHP installation can load, not what you normally connect to.
+
+## The image tag did not move with the fix
+
+When the advisory appeared, the official Docker image's `latest` tag still pointed to 6.3.2. Reports say `latest` and `6` have pointed to 6.3.4 since December 27, while the `5` tags have not been updated.
+
+This creates a specific trap. A team that ran `docker pull adminer` on December 25 or 26, saw it succeed, and closed the ticket is still running a vulnerable version. Containers created earlier also keep the old image until they are recreated, regardless of what the tag points to now.
+
+## Check what is actually running
+
+Start by finding every instance, including the ones nobody remembers adding to a compose file.
+
+```bash
+# List running containers built from an adminer image
+docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}' | grep -i adminer
+
+# Read the version from the file inside each container
+for c in $(docker ps --format '{{.Names}} {{.Image}}' | awk '/adminer/ {print $1}'); do
+  echo "== $c"
+  docker exec "$c" sh -c 'grep -m1 -o "@version [0-9.]*" /var/www/html/adminer.php' \
+    || echo "version not found, check manually"
+done
+```
+
+Image names are not the only hiding place. A single `adminer.php` file copied into a web root for a one-off migration is common, so search your servers and repositories for it as well.
+
+```bash
+find /var/www /srv -type f -iname 'adminer*.php' 2>/dev/null
+```
+
+## Pin the version and narrow the exposure
+
+Pin an explicit version so the file shows which release is expected, and bind the port to localhost.
+
+```yaml
+services:
+  adminer:
+    image: adminer:6.3.4
+    ports:
+      - "127.0.0.1:8081:8080" # reach it through an SSH tunnel
+    profiles: ["tools"]       # does not start by default
+    restart: "no"
+```
+
+Then recreate rather than restart:
+
+```bash
+docker compose --profile tools pull adminer
+docker compose --profile tools up -d --force-recreate adminer
+```
+
+## If you cannot upgrade yet
+
+The advisory suggests putting HTTP authentication in front of Adminer, or rejecting requests whose query string contains `%00`. It describes these as untested, and states that the `login-ip` plugin does not stop the attack. A reverse proxy can apply both.
+
+```nginx
+location / {
+    auth_basic           "internal tools";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+
+    if ($args ~* "%00") { return 403; }
+
+    proxy_pass http://127.0.0.1:8081;
+}
+```
+
+This buys time and does not replace the upgrade. Taking the service offline is the more reliable stopgap.
+
+## Our view
+
+The vulnerability is serious, but the recurring problem is how database tools get deployed. They are added for convenience, given network access to production data, and then left out of dependency updates because they are not part of the application.
+
+We suggest three standing rules:
+
+1. **No always-on database UI.** Start it when needed and stop it afterwards.
+2. **No public listener.** Require a VPN, SSH tunnel, or identity-aware proxy.
+3. **Same update process as application images.** If a bot proposes updates for your app's base image, it should cover tooling images too.
+
+If an exposed instance was running a vulnerable version after December 25, patching is not the end of the work. Preserve logs, look for unexpected files and processes on the host, and rotate the database credentials that instance could reach.
+
+Be careful about reading a quiet log as proof of safety. Standard access logs record the request line but not POST bodies, so an attempt submitted through the login form may leave no visible `%00`. An empty search result settles nothing on its own. Check outbound connections and new files on the host as well.
+
+## Checklist
+
+- Inventory containers and stray `adminer*.php` files
+- Confirm the running version is 6.3.4 or later, not only the tag
+- Recreate containers after pulling
+- Remove public access to the login page
+- Review logs for requests containing `%00` since December 25

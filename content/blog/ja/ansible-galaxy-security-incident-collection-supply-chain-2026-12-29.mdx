@@ -1,0 +1,106 @@
+---
+title: "Ansible Galaxyが停止中: 次のplaybook実行前に確認すること"
+description: "セキュリティインシデントによりAnsible Galaxyがオフラインになりました。コレクションの棚卸し、検証の限界、デプロイを止めない方法を整理します。"
+date: "2026-12-29"
+status: "published"
+tags: ["Ansible", "Security", "Supply Chain", "DevOps", "CI/CD"]
+thumbnail: ""
+author: "webhani"
+slug: "ansible-galaxy-security-incident-collection-supply-chain-2026-12-29"
+---
+
+Ansible Galaxyは12月26日からオフラインになっています。Ansibleのコミュニティチームはセキュリティインシデントを認め、サイトを停止し、認証情報をローテーションしてセッションを無効化したうえで調査を進めています。
+
+## 確認された事実と主張を分ける
+
+どこまで対応するかを決めるうえで、この区別は重要です。
+
+- **Ansibleコミュニティチームの発表**: セキュリティインシデント、サイトの停止、認証情報のローテーション、セッションの無効化。
+- **セキュリティ企業Lavaの報告**: 侵入にはゼロデイが使われ、12月7日に始まり、12月26日に発見された。コミュニティチームの告知には、ゼロデイもこの日付も記載されていません。
+- **不明**: コレクションの内容が改ざんされたかどうか。確認時点で、悪意あるコレクションは特定されていません。
+
+当社は、12月7日を保守的な調査開始点とし、公式の調査結果が出た段階で見直すことを推奨します。
+
+## 影響は開発者のPCにとどまらない
+
+コレクションには、control nodeで動くPythonコードと、管理対象ホストで(多くは `become: true` で)動くモジュールが含まれます。control nodeにはSSH鍵、vaultのパスワード、クラウドの認証情報が置かれているのが一般的です。改ざんされたコレクションは、そのすべてのすぐ近くで動くことになります。
+
+## 棚卸しをする
+
+開発端末、CI runner、自動化サーバーにインストールされているものを一覧にします。
+
+```bash
+ansible-galaxy collection list --format json > collections-$(hostname)-$(date +%F).json
+ansible-galaxy role list
+```
+
+次に、それぞれの入手元と時期を特定します。CIのジョブログ、execution environmentイメージのビルド日、社内のアーティファクトストア、ミラーが手がかりになります。12月7日以降に同期したミラーは、直接ダウンロードと同じ扱いです。ファイルのタイムスタンプだけに頼らないでください。
+
+対象はコレクションだけではありません。Galaxyから入れたroleも同じ権限で動きますが、`ansible-galaxy` にはrole用の `verify` サブコマンドがありません。上流リポジトリと比較してください。Galaxyから取得して自社リポジトリに取り込んだroleも確認対象です。
+
+## 検証コマンドの限界
+
+次のコマンドを実行して安心したくなるかもしれません。
+
+```bash
+ansible-galaxy collection verify community.general --offline
+```
+
+`--offline` の検証は、インストール済みファイルを、同じアーカイブに含まれていたmanifestと比較します。インストール後の変更は検出できますが、アーカイブ自体が正しいかは分かりません。改ざんされたアーカイブなら、manifestも一致しているはずだからです。StepSecurityの分析によると、Galaxyのコミュニティコンテンツは署名されていないため、署名に頼れない場合も多くあります。
+
+意味のある比較には、対象期間より前の基準が必要です。レビュー時に記録したチェックサム、以前ビルドしたイメージ、上流のGitタグなどです。
+
+```bash
+# インストール済みコレクションを一定の順序でハッシュ化
+hash_tree() {
+  (cd "$1" && find . -type f ! -path '*/__pycache__/*' -print0 |
+    LC_ALL=C sort -z | xargs -0 sha256sum)
+}
+
+hash_tree /path/to/known-good/community/general > good.txt
+hash_tree ~/.ansible/collections/ansible_collections/community/general > current.txt
+diff good.txt current.txt && echo "一致"
+```
+
+両側で同じバージョンを比較してください。そうでなければ差分に意味はありません。また、これは基準との一致を確認するものなので、価値は基準の信頼性で決まります。
+
+## デプロイを継続する
+
+Galaxyが使えない間にインストールが必要な場合は、Gitリポジトリを指定し、コミットを固定できます。
+
+```yaml
+# requirements.yml
+collections:
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: "<レビュー済みの完全なコミットSHA>"
+```
+
+```bash
+ansible-galaxy collection install -r requirements.yml -p ./collections --no-deps
+```
+
+`--no-deps` は、依存関係をGalaxyサーバーから解決しようとする動作を止めます。そのため、依存するコレクションは自分で列挙してください。Gitを指定すれば安全というわけでもありません。公式の上流リポジトリであることを確認し、Galaxyの署名検証は適用されない点に注意してください。
+
+多くの場合、最善なのは何も変えないことです。12月7日より前にビルドしたexecution environmentイメージがあれば、それを使い続けて再ビルドを延期します。
+
+## webhaniの見解
+
+今回のインシデントは、よくある弱点を浮き彫りにしています。アプリケーションの依存関係はlockfileとハッシュで固定しているのに、はるかに強い権限を持つインフラ自動化では、実行時にレジストリが返すものをそのまま入れているチームは少なくありません。`requirements.yml` のバージョン番号は、要求したリリースを示すだけで、受け取った中身は保証しません。
+
+次の方向への移行を勧めます。
+
+1. execution environmentは一度だけビルドし、同じイメージを各環境へ昇格させる
+2. レビュー時にコレクションのチェックサムを記録する
+3. 実行時にはレジストリへアクセスせずにplaybookを動かす
+4. control nodeの認証情報を環境ごとに分離する
+
+説明のつかない差分が見つかった場合は、そのcontrol nodeの使用を止め、調査用に保全し、読み取り可能だった認証情報をすべて交換してください。
+
+## チェックリスト
+
+- コレクションとroleの更新を凍結する
+- control node、runner、イメージ、ミラーを棚卸しする
+- 12月7日以降に取得したものを特定する
+- それ以前に記録した基準と比較する
+- 通常のインストールに戻す前に、コミュニティチームの続報を確認する
