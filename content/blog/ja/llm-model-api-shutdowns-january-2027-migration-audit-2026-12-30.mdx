@@ -1,0 +1,113 @@
+---
+title: "2027年1月のモデル停止に備える: OpenAIとClaudeの移行監査"
+description: "1月14日にGPT-4oとGPT-4.1系、1月22日にClaude Opus 4.5がAPIから停止されます。利用箇所の洗い出しと、モデルIDの置換だけでは済まない変更点を整理します。"
+date: "2026-12-30"
+status: "published"
+tags: ["AI", "LLM", "Claude", "OpenAI", "Migration"]
+thumbnail: ""
+author: "webhani"
+slug: "llm-model-api-shutdowns-january-2027-migration-audit-2026-12-30"
+---
+
+年明けすぐに、LLM APIのモデル停止が続きます。停止後のリクエストは失敗するため、年末年始をまたぐシステムほど早めの確認が必要です。
+
+## 主な停止日
+
+| 日付 | 対象 | 移行先 |
+| --- | --- | --- |
+| 1月6日 | OpenAI `tts-1`, `tts-1-hd` | `gpt-realtime-2.1-mini` |
+| 1月14日 | `gpt-4o`, `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini` と日付付きスナップショット | `gpt-6-luna` |
+| 1月20日 | 旧世代のrealtime/audioモデル | 各後継モデル |
+| 1月22日 | Claude `claude-opus-4-5-20251101`（`claude-opus-4-5`を含む） | `claude-opus-5-6` または `claude-opus-5-5` |
+
+これは各社の直接APIの日程です。Azure、Amazon Bedrock、Google Cloudなどのクラウド経由では日程が異なることがあります。OpenAI側の内容は公式の[Deprecationsページ](https://developers.openai.com/api/docs/deprecations)で最新情報を確認してください。
+
+## まず利用箇所を洗い出す
+
+モデルIDはコードだけでなく、環境変数、IaC、DBに保存したテナント設定、評価スクリプトにも残ります。
+
+```bash
+# 停止対象のモデルIDをリポジトリ全体から検索する
+rg -n --hidden -g '!.git' -g '!node_modules' \
+  -e 'gpt-4o(-mini)?(-[0-9]{4}-[0-9]{2}-[0-9]{2})?\b' \
+  -e 'gpt-4\.1(-mini)?(-[0-9]{4}-[0-9]{2}-[0-9]{2})?\b' \
+  -e 'tts-1(-hd)?\b' \
+  -e 'claude-opus-4-5(-20251101)?\b'
+```
+
+リポジトリの検索だけでは、管理画面から設定した値は見つかりません。Claudeの場合、ConsoleのUsageページから**Export**すると、APIキーとモデルごとの利用量をCSVで確認できます。実際のトラフィックと突き合わせるのが確実です。
+
+## ID置換だけでは壊れる: Claude Opus 4.5 → 5.6
+
+公式の移行ガイドによると、次のリクエストはOpus 5.6で400エラーになります。
+
+- `thinking: {"type": "enabled", "budget_tokens": N}` や `"disabled"`
+- `temperature`、`top_p`、`top_k`
+- アシスタントのターンをprefillする形式
+- `tool_choice` の `tool` と `any`
+
+あわせて、30日間のデータ保持が要件です（ZDRの対象組織を除く）。
+
+```python
+# 移行前（Opus 4.5向け）
+client.messages.create(
+    model="claude-opus-4-5",
+    max_tokens=8000,
+    temperature=0.2,
+    thinking={"type": "enabled", "budget_tokens": 4000},
+    messages=messages,
+)
+
+# 移行後（Opus 5.6向け）
+response = client.messages.create(
+    model="claude-opus-5-6",
+    max_tokens=10000,  # 同じ文章でもトークン数が増える可能性がある
+    thinking={"type": "adaptive"},
+    output_config={"effort": "medium"},
+    messages=messages,
+)
+
+# 先頭がthinkingブロックの場合があるため、typeで取り出す
+text = "".join(b.text for b in response.content if b.type == "text")
+```
+
+`content[0].text` を前提にしたコードはエラーの原因になります。また `tool_choice` でツール呼び出しを強制していた処理は、プロンプトで指示し、`tool_use` が返らないケースも扱う設計に変える必要があります。
+
+## OpenAI側の注意点
+
+`gpt-6-luna` への移行では、Chat Completionsのfunction toolsが `reasoning_effort: "none"` でのみ動くという開発者コミュニティの報告があります。公式の記述として確認したものではないため、ツール呼び出しを使う経路は必ず実リクエストで検証してください。
+
+## 再発を防ぐ仕組み
+
+今回の対応で終わらせず、次の停止に備えた構成にします。
+
+```typescript
+// モデルIDは1か所に集約し、用途名で参照する
+export const MODELS = {
+  summarize: process.env.MODEL_SUMMARIZE ?? "gpt-6-luna",
+  review: process.env.MODEL_REVIEW ?? "claude-opus-5-6",
+} as const;
+```
+
+そのうえで、CIで定期的に次の2点を確認することをおすすめします。
+
+1. 利用中のモデルがモデル一覧APIに存在し、停止日が近づいていないか（OpenAIのモデルAPIは `shutdown_date` を返すようになったと案内されています）
+2. 実際のリクエスト形式（ツール、構造化出力、パラメータ）で最小限の契約テストが通るか
+
+## 期限に間に合わせる切り替え手順
+
+残り約2週間では、本格的な評価基盤の整備は間に合いません。それでも次の順序で多くの失敗は防げます。
+
+まず、失敗した場合の影響で利用箇所に優先順位を付けます。顧客向けのチャットや請求に関わる抽出処理は、社内向けの要約より先です。月次バッチのように実行頻度が低い処理は、停止後に初めて動いて失敗する可能性があるため、別途印を付けておきます。
+
+次に、旧モデルが応答するうちに基準データを保存します。代表的な入力、出力、レイテンシ、トークン数を残してください。停止後は比較対象を作れません。
+
+切り替えは設定フラグを使い、1か所ずつ行います。HTTPエラー率だけでなく、パース失敗、空の応答、拒否、`max_tokens` による打ち切りを監視します。200が返ってもパーサーが読めなければ障害です。
+
+最後に、呼び出しが失敗した場合の挙動を決めます。404や400は再試行しても直らないため、設定ミスとして分類し、アラートを出すようにします。
+
+## webhaniの見解
+
+モデルの停止は例外的な出来事ではなく、定期的な依存関係の更新と同じ扱いにするべきです。移行コストを決めるのはIDの置換ではなく、出力の扱い方と評価の有無です。代表的な入力を20〜50件用意し、新旧モデルの出力、レイテンシ、コストを比較できる状態にしておけば、次回の判断は大幅に速くなります。
+
+今週中に行うことは3つです。利用モデルの棚卸し、停止日が最も近い経路の検証、そしてロールバックできない前提でのリリース計画です。停止後は旧モデルに戻せません。
