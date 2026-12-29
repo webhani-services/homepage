@@ -1,0 +1,101 @@
+---
+title: "Two Days Until AWS Developer and Business Support End"
+description: "AWS discontinues Developer Support and Business Support on January 1, 2027. How to decide on Business Support+ and find automation that depends on the Support API."
+date: "2026-12-30"
+status: "published"
+tags: ["AWS", "Cloud", "DevOps", "FinOps", "Operations"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-developer-business-support-end-2027-01-01-checklist-2026-12-30"
+---
+
+AWS is discontinuing Developer Support and Business Support as of January 1, 2027, with Business Support+ as the successor. This affects how you reach AWS during an incident, so check each account before the year ends.
+
+## What changes
+
+The AWS Support FAQ says you can upgrade to Business Support+ at any time before January 1. Moving requires an active opt-in, and a Developer Support account that does not opt in drops to Basic Support. Third-party guides disagree on what happens to Business Support accounts, so do not assume an automatic upgrade. Confirm the current plan in the console.
+
+Basic Support does not let you open technical cases. A 3 a.m. outage is a bad time to learn that.
+
+## Price and response time
+
+Business Support+ costs the greater of $29 per account per month or a tiered share of monthly AWS charges:
+
+| Monthly charges | Rate |
+| --- | --- |
+| Up to $10K | 9% |
+| $10K to $80K | 7% |
+| $80K to $250K | 5% |
+| Over $250K | 3% |
+
+The response target for critical cases is 30 minutes. The minimum is lower than the $100 of the old Business plan, but it applies per account. Organizations with many small accounts should add up those minimums.
+
+```python
+# Rough tiered estimate. Verify against the official pricing page.
+TIERS = [(10_000, 0.09), (80_000, 0.07), (250_000, 0.05), (float("inf"), 0.03)]
+
+def business_support_plus(monthly_charges: float) -> float:
+    fee, lower = 0.0, 0.0
+    for upper, rate in TIERS:
+        fee += max(min(monthly_charges, upper) - lower, 0) * rate
+        lower = upper
+    return max(fee, 29.0)
+
+accounts = {"prod": 24_000, "staging": 1_800, "sandbox": 90}
+for name, charges in accounts.items():
+    print(f"{name}: ${business_support_plus(charges):,.2f}")
+```
+
+Not every account needs the same plan. Paying for production and leaving disposable sandboxes on Basic is a reasonable decision, as long as it is a decision.
+
+## Check account by account
+
+The AWS Support API is available only on paid plans, which makes it a quick probe across an organization. Accounts without it return `SubscriptionRequiredException`.
+
+```bash
+# Assumes one AWS CLI profile per account
+for profile in prod staging sandbox; do
+  if out=$(aws support describe-severity-levels \
+        --region us-east-1 --profile "$profile" 2>&1); then
+    echo "$profile: paid support"
+  elif grep -q SubscriptionRequiredException <<<"$out"; then
+    echo "$profile: no paid support"
+  else
+    echo "$profile: check manually -> $out"
+  fi
+done
+```
+
+This does not tell you the plan name; read that in the Support Center console. Treat other errors, such as missing IAM permissions, separately from "no plan".
+
+## Look for silent dependencies
+
+An account that falls back to Basic can quietly break:
+
+- Incident tooling that opens cases automatically (`support:CreateCase`)
+- Scheduled jobs that pull Trusted Advisor results for cost or security checks
+- Runbooks whose escalation step is "open a case with AWS"
+
+```bash
+# Find Support API usage in your repositories
+rg -n -e 'aws support ' -e "client\(['\"]support['\"]" \
+  -e '@aws-sdk/client-support' -e 'support:\*'
+```
+
+Watch for jobs that swallow errors. A report with zero findings and a report that could not be fetched must look different in your logs and dashboards. If a scheduled check feeds a weekly review, make the job fail loudly when the API call is rejected.
+
+## Plan for incidents without a paid plan
+
+Some accounts will end up on Basic, by choice or by oversight. Write down what that means before it matters.
+
+Basic still gives you account and billing cases, documentation, re:Post, and the AWS Health Dashboard for service events. It does not give you an engineer for a technical problem. For each account on Basic, the runbook should say who can change the plan, which IAM permission and approval that needs, and what the team does while waiting. Do not assume an upgrade during an incident is instant or pre-approved.
+
+For production accounts, run one short drill after January 1. Have the on-call engineer sign in with their usual role, open the Support Center, and confirm they can reach the case creation form with the expected severity available, without submitting a test emergency. Permissions granted through IAM Identity Center often differ from what an administrator sees, and a drill finds that gap cheaply.
+
+Record the result next to the account inventory: plan, owner, monthly estimate, and the date someone last verified access. That table is small, and it answers most questions that come up during an outage or a budget review.
+
+## Our take
+
+A support plan is usually treated as a line on the invoice, but it is part of your incident response design. The useful question is not what it costs. It is who you call, and what you can ask, when this account has an unexplained failure at night.
+
+Before January 1: list the current plan for every account, make the opt-in decision for production, find automation that relies on the Support API, and update the runbooks. Then read the first January or February invoice and confirm the amount matches your estimate.

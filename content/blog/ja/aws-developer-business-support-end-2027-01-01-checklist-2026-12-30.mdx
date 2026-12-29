@@ -1,0 +1,102 @@
+---
+title: "AWS Developer/Business Support終了まで2日: 確認すべきこと"
+description: "2027年1月1日にAWSのDeveloper SupportとBusiness Supportが終了します。Business Support+への移行判断と、Support APIに依存する運用の確認方法を整理します。"
+date: "2026-12-30"
+status: "published"
+tags: ["AWS", "Cloud", "DevOps", "FinOps", "Operations"]
+thumbnail: ""
+author: "webhani"
+slug: "aws-developer-business-support-end-2027-01-01-checklist-2026-12-30"
+---
+
+AWSは2027年1月1日付でDeveloper SupportとBusiness Supportを終了します。後継はBusiness Support+です。障害対応の連絡手段に関わるため、年末のうちにアカウントごとの状態を確認してください。
+
+## 何が変わるのか
+
+公式FAQでは、1月1日より前にいつでもBusiness Support+へアップグレードできると案内されています。移行には自分でのオプトインが必要とされ、Developer SupportのアカウントはオプトインしなければBasic Supportに下がります。Business Supportの扱いは第三者の解説で説明が分かれているため、自動移行を前提にせず、コンソールで現在のプランを確認するのが安全です。
+
+Basic Supportでは技術的な問い合わせのケースを起票できません。深夜の障害で初めて気づく、という状況は避けたいところです。
+
+## Business Support+の料金と応答時間
+
+料金はアカウントごとに月額29ドルか、月間AWS利用料に対する次の料率のいずれか高い方です。
+
+| 利用料の区分 | 料率 |
+| --- | --- |
+| 1万ドルまで | 9% |
+| 1万〜8万ドル | 7% |
+| 8万〜25万ドル | 5% |
+| 25万ドル超 | 3% |
+
+重大なケースの応答目標は30分です。最低料金は従来のBusiness Supportの100ドルより下がりますが、アカウント単位の課金である点に注意してください。利用料の小さいアカウントが多い組織では、下限の積み上げが効いてきます。
+
+```python
+# 段階料率での概算（契約前に公式の料金ページで必ず確認する）
+TIERS = [(10_000, 0.09), (80_000, 0.07), (250_000, 0.05), (float("inf"), 0.03)]
+
+def business_support_plus(monthly_charges: float) -> float:
+    fee, lower = 0.0, 0.0
+    for upper, rate in TIERS:
+        fee += max(min(monthly_charges, upper) - lower, 0) * rate
+        lower = upper
+    return max(fee, 29.0)
+
+accounts = {"prod": 24_000, "staging": 1_800, "sandbox": 90}
+for name, charges in accounts.items():
+    print(f"{name}: ${business_support_plus(charges):,.2f}")
+```
+
+すべてのアカウントに同じプランが必要とは限りません。本番には付け、使い捨ての検証環境はBasicにする、という判断も妥当です。
+
+## アカウントごとに確認する
+
+AWS Support APIは有料プランでのみ利用できます。これを使うと、Organizations配下の各アカウントでAPIが呼べるかを一括で確認できます。呼べないアカウントは `SubscriptionRequiredException` になります。
+
+```bash
+# 各アカウントでSupport APIが利用できるかを確認する
+# 前提: アカウントごとのAWS CLIプロファイルがあること
+for profile in prod staging sandbox; do
+  if out=$(aws support describe-severity-levels \
+        --region us-east-1 --profile "$profile" 2>&1); then
+    echo "$profile: paid support"
+  elif grep -q SubscriptionRequiredException <<<"$out"; then
+    echo "$profile: no paid support"
+  else
+    echo "$profile: check manually -> $out"
+  fi
+done
+```
+
+この結果はプラン名までは示しません。どのプランかはSupport Centerのコンソールで確認してください。権限不足などのエラーは、有料プランなしと区別して扱います。
+
+## 自動化の依存関係も見る
+
+Basicに下がると、次のような仕組みが静かに止まる可能性があります。
+
+- 障害検知からサポートケースを自動起票する処理（`support:CreateCase`）
+- Trusted Advisorの結果を定期取得してコストやセキュリティを監視するジョブ
+- ランブックに書かれた「AWSにエスカレーションする」という手順
+
+```bash
+# Support APIを呼んでいる箇所をリポジトリから探す
+rg -n -e 'aws support ' -e "client\(['\"]support['\"]" \
+  -e '@aws-sdk/client-support' -e 'support:\*'
+```
+
+失敗を握りつぶすジョブは特に注意が必要です。「検出結果ゼロ」と「取得できなかった」を区別してログに残すようにしてください。
+
+## 有料プランがない場合の対応も決めておく
+
+意図的であれ見落としであれ、Basicになるアカウントは出てきます。必要になる前に、その意味を文書化しておきます。
+
+Basicでもアカウントや請求の問い合わせ、ドキュメント、re:Post、AWS Health Dashboardは利用できます。一方、技術的な問題でエンジニアの支援は受けられません。Basicのアカウントについては、誰がプランを変更できるのか、どのIAM権限と承認が必要か、待つ間に何をするのかをランブックに書きます。障害中のアップグレードがすぐに反映され、承認も下りるとは想定しないでください。
+
+本番アカウントでは、1月1日以降に短い訓練を一度行うことをおすすめします。当番のエンジニアが普段のロールでSupport Centerを開き、想定する重要度を選べるケース作成画面まで到達できるかを確認します（テストの緊急ケースは送信しません）。IAM Identity Center経由の権限は管理者の見え方と異なることが多く、訓練なら低コストで気づけます。
+
+結果はアカウント一覧に、プラン、担当者、月額の見積もり、最後にアクセスを確認した日として記録します。小さな表ですが、障害時と予算見直しの両方で役立ちます。
+
+## webhaniの見解
+
+サポートプランは請求項目として扱われがちですが、実際には障害対応設計の一部です。判断の基準は料金ではなく、「このアカウントで深夜に原因不明の障害が起きたとき、誰に何を聞くのか」です。
+
+1月1日までに行うことは、全アカウントの現行プランの一覧化、本番アカウントのオプトイン判断、Support APIに依存する自動化の洗い出し、ランブックの更新です。あわせて、移行後の最初の請求書で実際の金額を確認することをおすすめします。
