@@ -1,0 +1,94 @@
+---
+title: "GitHub Actions Drops ARM32 Hosted Runners and Copilot Review Billing Shifts: A CI Audit Checklist"
+description: "Two scheduled GitHub changes land this month: ARM32 job execution ends on hosted runners, and Copilot code review billing moves to organizations on December 30. How to check whether you are affected."
+date: "2026-12-19"
+status: "published"
+tags: ["GitHub Actions", "CI/CD", "DevOps", "Docker", "Cost Management"]
+thumbnail: ""
+author: "webhani"
+slug: "github-actions-arm32-runner-end-copilot-review-billing-ci-audit-2026-12-19"
+---
+
+Two scheduled changes from GitHub are worth a short audit before the year ends. According to GitHub changelog entries as relayed by a community feed, GitHub Actions hosted runners end support for ARM32 job execution on Windows and Linux by December 8, 2026, and Copilot code review for members with a Copilot license will be billed to the organization starting December 30, 2026 unless a billing choice has been made.
+
+We could only confirm these dates through a secondary aggregator, not the original changelog posts, so treat the specifics as a prompt to check, not as settled facts. Read the primary notices on github.blog/changelog and in your organization's billing settings before acting. The audit approach below holds either way.
+
+## Why quiet CI changes hurt
+
+Deprecations like these rarely break the main branch loudly. They tend to surface as one nightly job that has been red for a week, or as a billing line nobody expected. Both are cheap to find in advance and annoying to find afterward. A thirty-minute audit now is a better use of time than a postmortem in January.
+
+## Audit 1: Are any jobs targeting ARM32?
+
+ARM32 on hosted runners is niche, so most teams will find nothing. The ones who do are usually building for embedded devices, Raspberry Pi class hardware, or older mobile toolchains. There are three common ways ARM32 sneaks into a pipeline.
+
+**Direct runner labels.** Search workflows for runner labels or matrix entries that mention `arm` in a way that is not `arm64`.
+
+```bash
+# Workflows that mention an ARM runner label or arm architecture
+git grep -nE 'runs-on:.*(arm|ARM)' -- .github/workflows
+git grep -nE 'arm/v7|armv7|armhf|arm32' -- .github .
+```
+
+**Docker multi-platform builds.** A `docker buildx` step that lists `linux/arm/v7` builds a 32-bit ARM image. On a hosted x86 or ARM64 runner this is normally done through emulation, which is a different mechanism from running a job on an ARM32 host, so confirm against GitHub's notice which of these your builds actually use.
+
+```yaml
+- uses: docker/build-push-action@v6
+  with:
+    platforms: linux/amd64,linux/arm64,linux/arm/v7   # check this line
+```
+
+**Test matrices and cross-compilation.** Go, Rust, and C projects often list `GOARCH=arm`, `armv7-unknown-linux-gnueabihf`, or `arm-linux-gnueabihf` toolchains. Those are cross-compilation targets and usually run on a 64-bit host, but they show you which artifacts your users still depend on.
+
+If the search returns hits, the question to ask is not "how do we keep this running" but "who still consumes the ARM32 artifact". If the answer is nobody, remove the target. If somebody does, plan either a self-hosted runner or a cross-compile-and-test-under-emulation path, and note that emulated test runs are slower and can hide timing-dependent bugs.
+
+## Audit 2: Who pays for Copilot code review?
+
+The second change is a billing one. As relayed by the same feed, if an organization has not chosen how to bill Copilot code review for members who hold a Copilot license, those reviews are billed to the organization from December 30.
+
+This is not a technical migration, but it is where surprises come from, so treat it as a governance item:
+
+1. Open the organization's billing and Copilot settings and find the code review billing option.
+2. Decide explicitly: bill the organization, or leave it to individual license holders where that is supported.
+3. Set a budget or spending limit if the settings allow one, and add an alert.
+4. Tell the team. Developers who enable automatic review on every pull request are creating a usage pattern, and it helps if they know it has a price.
+
+The question is less "is this expensive" than "is it intentional". A decision recorded in your internal runbook is worth more than the exact choice.
+
+## A small CI hygiene pass while you are there
+
+Since you are already in the workflows directory, a few checks cost little and pay off.
+
+**Pin third-party actions by commit SHA.** Recent supply-chain incidents in the CI ecosystem make mutable tags like `@v4` a risk for anything with access to secrets. Pinning by SHA, with Dependabot or Renovate updating them, keeps updates reviewable.
+
+**Set `permissions` explicitly.** A workflow without a `permissions:` block inherits the repository default. Declare the minimum per workflow, and raise it per job only where needed.
+
+```yaml
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<full-commit-sha>
+```
+
+**Look for jobs that never run.** Matrix entries for platforms nobody ships to are the usual casualty of deprecation notices. Removing them shortens CI and removes future surprise.
+
+**Check runner image labels.** `ubuntu-latest` moves on GitHub's schedule. If your build is sensitive to the toolchain version, pin an explicit image label and upgrade deliberately.
+
+## What we recommend
+
+- Run the two `git grep` searches above across every repository, not just the main one. Forgotten tooling repos are where old targets survive.
+- If ARM32 appears, identify the consumer of the artifact before choosing a fix.
+- Make the Copilot billing choice deliberately and write it down before December 30.
+- Use the occasion to pin actions and set `permissions`.
+
+None of this is dramatic work. The value is in doing it on a calm weekday instead of discovering it from a failed release build.
+
+## Takeaways
+
+- Verify both changes against GitHub's own changelog; the dates here come from a secondary source.
+- Search for `arm/v7`, `armhf`, and ARM runner labels to see whether you are affected.
+- Treat Copilot review billing as a governance decision with an owner and a limit.
+- Pair the audit with SHA-pinned actions and explicit `permissions`.
